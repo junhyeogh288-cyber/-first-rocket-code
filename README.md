@@ -74,25 +74,45 @@ else                           trigger_safe_abort(); // 3대 모두 불일치 �
 
 ```text
 .
-├── index.html   # 발사 통제실 3단 레이아웃 및 블랙박스 리포트 팝업 구조
-├── style.css    # 우주 발사 통제실 다크 모드 디자인 및 반응형 스타일
-├── obc.js       # 비행 컴퓨터 핵심 로직 (상태 머신, 3중화 투표, 워치독, 물리/제어 엔진)
-├── ui.js        # 화면 제어, 이벤트 연결, 60FPS Canvas 로켓 애니메이션 렌더러
-└── README.md    # 프로젝트 소개 및 실행 가이드
+├── index.html                        # 웹 시뮬레이터: 발사 통제실 3단 레이아웃 및 리포트 팝업
+├── style.css                         # 웹 시뮬레이터: 다크 모드 디자인 및 반응형 스타일
+├── obc.js                            # 웹 시뮬레이터: 브라우저용 비행 컴퓨터 핵심 로직
+├── ui.js                             # 웹 시뮬레이터: 60FPS Canvas 로켓 애니메이션 렌더러
+├── obs_software/                     # 중앙 장치 OBS(OBC) 실제 임베디드 C 소프트웨어
+│   ├── obs_config.h                  #   하드웨어 핀맵, 고정소수점 상수, 철학별 안전 한계치
+│   ├── obs_core.h                    #   센서 패킷, 3중화 CPU 노드, 순환 블랙박스 구조체
+│   ├── obs_core.c                    #   상태 머신, TMR 투표기, 워치독, 이중 센서, PD 노즐 제어
+│   └── main_sim.c                    #   6종 자동 검증 테스트 러너 (gcc로 즉시 실행)
+├── obs_hardware/                     # 중앙 장치 OBS(OBC) FPGA 하드웨어 회로 및 보드 설계서
+│   ├── tmr_voter_watchdog.v          #   합성 가능한 Verilog-2001 3중화 투표기·3채널 워치독·차단 릴레이
+│   ├── tb_tmr_voter_watchdog.v       #   하드웨어 회로 5종 자동 검증 테스트벤치 (iverilog)
+│   └── hardware_wiring.md            #   블록도, MCU↔FPGA 핀맵, 3중화 전원, 권장 부품표(BOM)
+└── README.md                         # 프로젝트 소개 및 실행 가이드
 ```
 
-> 모든 코드에는 초보자도 각 부품(비행 컴퓨터, 투표 로직, 워치독, 안전 감시 등)의 역할을 쉽게 이해할 수 있도록 한국어 주석이 달려 있습니다.
+> 모든 코드에는 초보자도 각 부품(비행 컴퓨터, 투표 로직, 워치독, 안전 감시, 하드웨어 핀맵 등)의 역할을 쉽게 이해할 수 있도록 한국어 주석이 달려 있습니다.
 
 ---
 
-## ▶️ 실행 및 GitHub Pages 배포 방법
+## ▶️ 실행 및 테스트 방법
 
-### 1. 내 컴퓨터에서 바로 실행하기
-별도 프로그램 설치가 전혀 필요 없습니다.
+### 1. 웹 시뮬레이터 바로 실행 (설치 불필요)
 1. 이 저장소를 다운로드(또는 `git clone`)합니다.
-2. `index.html` 파일을 더블 클릭해 크롬/엣지/사파리 등 브라우저에서 바로 엽니다.
+2. `index.html` 파일을 더블 클릭해 브라우저에서 바로 엽니다.
 
-### 2. GitHub Pages로 무료 웹사이트 배포하기
+### 2. 중앙 장치 OBS 임베디드 C 소프트웨어 컴파일 및 테스트
+```bash
+gcc -Wall -Wextra -std=c99 obs_software/obs_core.c obs_software/main_sim.c -o obs_test
+./obs_test
+```
+
+### 3. 중앙 장치 OBS FPGA Verilog 하드웨어 시뮬레이션 테스트
+```bash
+iverilog -g2001 -Wall -o voter_sim obs_hardware/tmr_voter_watchdog.v obs_hardware/tb_tmr_voter_watchdog.v
+vvp voter_sim
+```
+
+### 4. GitHub Pages로 무료 웹사이트 배포하기
 1. GitHub 저장소 상단 **Settings** → 왼쪽 메뉴 **Pages**로 이동합니다.
 2. **Source**에서 `Deploy from a branch`를 선택하고, 브랜치를 `main` (`/ (root)`)으로 설정한 뒤 **Save**를 누릅니다.
 3. 잠시 후 생성되는 `https://<사용자명>.github.io/<저장소명>/` 주소로 누구나 접속할 수 있습니다.
