@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>로켓 비행 컴퓨터(OBC) 3중화 통제실 시뮬레이터</title>
+  <meta
+    name="description"
+    content="3중화 CPU 다수결 투표(TMR), 워치독 자동 재부팅, 상태 머신, 자동 노즐 균형 제어를 직접 실험하는 로켓 비행 컴퓨터 시뮬레이터"
+  />
+  <!-- 별도 외부 서버 요청 없이 오프라인·GitHub Pages 어디서나 오류 없이 표시되는 인라인 파비콘 -->
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230c1424'/%3E%3Cpath d='M32 10c9 9 11 20 11 30H21c0-10 2-21 11-30z' fill='%23f8fafc'/%3E%3Ccircle cx='32' cy='28' r='4.5' fill='%2322d3ee'/%3E%3Cpath d='M21 34l-7 9h7v-9zm22 0l7 9h-7v-9z' fill='%2338bdf8'/%3E%3Cpath d='M26 42h12l-6 13-6-13z' fill='%23f59e0b'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- ========================================================================
+       전체 발사 통제실 컨테이너
+       ======================================================================== -->
+  <div class="control-room">
+
+    <!-- ======================================================================
+         상단 헤더: 임무 제목, 현재 상태 배지, 회사별 비행 컴퓨터 철학 비교 모드 선택
+         ====================================================================== -->
+    <header class="top-header">
+      <div class="header-brand">
+        <div class="brand-title-row">
+          <h1>로켓 비행 컴퓨터(OBC) 통제실</h1>
+          <span id="mission-state-badge" class="status-badge badge-idle" role="status">발사대기</span>
+        </div>
+        <div class="brand-meta">
+          <span class="meta-item">비행 시간 <strong id="mission-clock" class="mono">00.0 초</strong></span>
+          <span class="meta-divider" aria-hidden="true">·</span>
+          <span class="meta-item">방어 성공 <strong id="header-defended-count" class="mono">0 회</strong></span>
+          <button
+            id="btn-open-report"
+            type="button"
+            class="btn-inline-report hidden"
+            aria-label="블랙박스 리포트 다시 보기"
+          >
+            블랙박스 리포트 보기
+          </button>
+        </div>
+      </div>
+
+      <!-- 회사별 비행 컴퓨터 철학 비교 모드 선택기 -->
+      <nav class="mode-switcher" aria-label="비행 컴퓨터 철학 비교 모드">
+        <span class="mode-switcher-label">비행 컴퓨터 철학 모드</span>
+        <div class="mode-buttons" role="tablist">
+          <button
+            id="mode-btn-spacex"
+            type="button"
+            class="mode-btn active"
+            data-mode="spacex"
+            role="tab"
+            aria-selected="true"
+          >
+            <span class="mode-btn-name">스페이스X 모드</span>
+            <span class="mode-btn-sub">3중화 투표 · 2초 고속 재부팅</span>
+          </button>
+          <button
+            id="mode-btn-stoke"
+            type="button"
+            class="mode-btn"
+            data-mode="stoke"
+            role="tab"
+            aria-selected="false"
+          >
+            <span class="mode-btn-name">스토크 스페이스 모드</span>
+            <span class="mode-btn-sub">이중 센서 검증 · 여유폭 자동 조절</span>
+          </button>
+          <button
+            id="mode-btn-aerospace"
+            type="button"
+            class="mode-btn"
+            data-mode="aerospace"
+            role="tab"
+            aria-selected="false"
+          >
+            <span class="mode-btn-name">정통 항공우주 모드</span>
+            <span class="mode-btn-sub">블루오리진·한화 · 경고 2건 즉시 중단</span>
+          </button>
+        </div>
+      </nav>
+    </header>
+
+    <!-- ======================================================================
+         상태 머신(State Machine) 진행 표시줄 + 선택된 철학 한 줄 안내
+         ====================================================================== -->
+    <section class="status-strip" aria-label="비행 상태 단계 및 철학 안내">
+      <ol class="state-stepper" id="state-stepper">
+        <li class="step-item active" data-step="발사대기">
+          <span class="step-dot"></span>
+          <span>발사대기</span>
+        </li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li class="step-item" data-step="카운트다운">
+          <span class="step-dot"></span>
+          <span>카운트다운</span>
+        </li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li class="step-item" data-step="상승중">
+          <span class="step-dot"></span>
+          <span>상승중</span>
+        </li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li class="step-item" data-step="1단 분리 완료">
+          <span class="step-dot"></span>
+          <span>1단 분리 완료</span>
+        </li>
+        <li class="step-divider" aria-hidden="true">|</li>
+        <li class="step-item step-abort" data-step="비상정지">
+          <span class="step-dot"></span>
+          <span>비상정지</span>
+        </li>
+      </ol>
+      <p id="mode-description-text" class="mode-description">
+        3중화 다수결 투표 + 고장 CPU 2초 고속 자동 재부팅으로 끝까지 임무를 완수합니다.
+      </p>
+    </section>
+
+    <!-- ======================================================================
+         메인 3단 통제실 레이아웃
+         1) 왼쪽 패널: 비행 컴퓨터 CPU 3대 + 다수결 투표 + 안전 감시 상태
+         2) 가운데 패널: 실시간 계기판 + 로켓 자세/발사 Canvas 애니메이션
+         3) 오른쪽 패널: 비행 제어 + 고장 주입 실험실 + 실시간 블랙박스 로그
+         ====================================================================== -->
+    <main class="dashboard-grid">
+
+      <!-- --------------------------------------------------------------------
+           [왼쪽 패널] 비행 컴퓨터 CPU 상태 & 3중화 다수결 투표
+           -------------------------------------------------------------------- -->
+      <section class="panel panel-left" aria-labelledby="panel-cpu-title">
+        <div class="panel-header">
+          <h2 id="panel-cpu-title">비행 컴퓨터 CPU 상태</h2>
+          <span class="panel-tag mono">제어 주기 0.1초 · 워치독 감시</span>
+        </div>
+
+        <!-- CPU-1, CPU-2, CPU-3 카드 3개를 나란히 배치 -->
+        <div class="cpu-grid" id="cpu-grid">
+          <!-- CPU-1 -->
+          <article class="cpu-card" id="cpu-card-1" data-status="정상">
+            <div class="cpu-card-top">
+              <span class="cpu-name">CPU-1</span>
+              <span class="cpu-badge badge-normal" id="cpu-status-1">정상</span>
+            </div>
+            <div class="cpu-heartbeat">
+              <span class="hb-led alive" id="cpu-hb-led-1" aria-hidden="true"></span>
+              <span class="hb-label" id="cpu-hb-text-1">심장박동 정상</span>
+            </div>
+            <div class="cpu-angle-block">
+              <span class="cpu-metric-label">계산 노즐 각도</span>
+              <strong class="cpu-angle mono" id="cpu-angle-1">0.0 도</strong>
+            </div>
+            <div class="cpu-footer">
+              <span class="cpu-role" id="cpu-role-1">만장일치</span>
+              <div class="cpu-progress-track">
+                <div class="cpu-progress-fill" id="cpu-progress-1"></div>
+              </div>
+              <span class="cpu-timer mono" id="cpu-timer-1">감시 정상</span>
+            </div>
+          </article>
+
+          <!-- CPU-2 -->
+          <article class="cpu-card" id="cpu-card-2" data-status="정상">
+            <div class="cpu-card-top">
+              <span class="cpu-name">CPU-2</span>
+              <span class="cpu-badge badge-normal" id="cpu-status-2">정상</span>
+            </div>
+            <div class="cpu-heartbeat">
+              <span class="hb-led alive" id="cpu-hb-led-2" aria-hidden="true"></span>
+              <span class="hb-label" id="cpu-hb-text-2">심장박동 정상</span>
+            </div>
+            <div class="cpu-angle-block">
+              <span class="cpu-metric-label">계산 노즐 각도</span>
+              <strong class="cpu-angle mono" id="cpu-angle-2">0.0 도</strong>
+            </div>
+            <div class="cpu-footer">
+              <span class="cpu-role" id="cpu-role-2">만장일치</span>
+              <div class="cpu-progress-track">
+                <div class="cpu-progress-fill" id="cpu-progress-2"></div>
+              </div>
+              <span class="cpu-timer mono" id="cpu-timer-2">감시 정상</span>
+            </div>
+          </article>
+
+          <!-- CPU-3 -->
+          <article class="cpu-card" id="cpu-card-3" data-status="정상">
+            <div class="cpu-card-top">
+              <span class="cpu-name">CPU-3</span>
+              <span class="cpu-badge badge-normal" id="cpu-status-3">정상</span>
+            </div>
+            <div class="cpu-heartbeat">
+              <span class="hb-led alive" id="cpu-hb-led-3" aria-hidden="true"></span>
+              <span class="hb-label" id="cpu-hb-text-3">심장박동 정상</span>
+            </div>
+            <div class="cpu-angle-block">
+              <span class="cpu-metric-label">계산 노즐 각도</span>
+              <strong class="cpu-angle mono" id="cpu-angle-3">0.0 도</strong>
+            </div>
+            <div class="cpu-footer">
+              <span class="cpu-role" id="cpu-role-3">만장일치</span>
+              <div class="cpu-progress-track">
+                <div class="cpu-progress-fill" id="cpu-progress-3"></div>
+              </div>
+              <span class="cpu-timer mono" id="cpu-timer-3">감시 정상</span>
+            </div>
+          </article>
+        </div>
+
+        <!-- 최종 다수결 투표(TMR) 채택 결과 -->
+        <div class="voter-box" id="voter-box" data-level="normal">
+          <div class="voter-header">
+            <span class="voter-title">최종 다수결 투표 채택 결과</span>
+            <span class="status-badge badge-normal" id="voter-status-badge">3대 만장일치</span>
+          </div>
+          <div class="voter-main">
+            <div class="voter-angle-wrap">
+              <span class="voter-angle-label">최종 채택 노즐 명령</span>
+              <strong class="voter-angle-value mono" id="voter-adopted-angle">0.0 도</strong>
+            </div>
+            <div class="voter-chips" aria-label="투표 참여 상태">
+              <span class="vote-chip agreed" id="vote-chip-1">CPU-1</span>
+              <span class="vote-chip agreed" id="vote-chip-2">CPU-2</span>
+              <span class="vote-chip agreed" id="vote-chip-3">CPU-3</span>
+            </div>
+          </div>
+          <p class="voter-summary" id="voter-summary">
+            CPU-1, CPU-2, CPU-3 모두 0.0 도로 일치하여 명령을 채택했습니다.
+          </p>
+        </div>
+
+        <!-- 센서 이중화 & 모드별 안전 감시 현황 -->
+        <div class="safety-monitor">
+          <div class="safety-header">
+            <span class="safety-title">안전 감시 · 센서 상태</span>
+            <span class="warning-pill" id="active-warning-pill">활성 경고 0건</span>
+          </div>
+          <dl class="safety-list">
+            <div class="safety-row">
+              <dt>자세 센서 운용</dt>
+              <dd id="sensor-status-value">
+                <span class="inline-dot dot-normal"></span>주 센서 정상 (예비 대기)
+              </dd>
+            </div>
+            <div class="safety-row">
+              <dt>기울기 안전 한계</dt>
+              <dd id="limit-tilt-value" class="mono">경고 14도 / 중단 25도</dd>
+            </div>
+            <div class="safety-row">
+              <dt>연소실 안전 한계</dt>
+              <dd id="limit-temp-value" class="mono">경고 3,200 / 중단 3,600 섭씨</dd>
+            </div>
+            <div class="safety-row">
+              <dt>고장 CPU 복구 속도</dt>
+              <dd id="limit-reboot-value" class="mono">격리 후 2.0초 자동 재부팅</dd>
+            </div>
+            <div class="safety-row">
+              <dt>안전 여유폭 제어</dt>
+              <dd id="adaptive-margin-value">고정 안전 기준 적용 (출력 100%)</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <!-- --------------------------------------------------------------------
+           [가운데 패널] 실시간 로켓 자세 & 발사 애니메이션 (Canvas)
+           -------------------------------------------------------------------- -->
+      <section class="panel panel-center" aria-labelledby="panel-flight-title">
+        <div class="panel-header">
+          <h2 id="panel-flight-title">실시간 로켓 자세 &amp; 발사 관제</h2>
+          <span class="panel-tag" id="atmosphere-zone-label">지상 발사대</span>
+        </div>
+
+        <!-- 상단 핵심 텔레메트리 계기판 (직관적 한국어 단위 표기) -->
+        <div class="telemetry-strip" role="region" aria-label="실시간 비행 수치">
+          <div class="telemetry-cell">
+            <span class="tele-label">고도</span>
+            <strong class="tele-value mono" id="tele-altitude">0 <small>미터</small></strong>
+          </div>
+          <div class="telemetry-cell">
+            <span class="tele-label">속도</span>
+            <strong class="tele-value mono" id="tele-velocity">0 <small>초속 미터</small></strong>
+          </div>
+          <div class="telemetry-cell" id="tele-temp-cell">
+            <span class="tele-label">연소실 온도</span>
+            <strong class="tele-value mono" id="tele-temp">24 <small>섭씨</small></strong>
+          </div>
+          <div class="telemetry-cell" id="tele-tilt-cell">
+            <span class="tele-label">기울기</span>
+            <strong class="tele-value mono" id="tele-tilt">0.0 <small>도</small></strong>
+          </div>
+          <div class="telemetry-cell">
+            <span class="tele-label">연료 잔량</span>
+            <strong class="tele-value mono" id="tele-fuel">100 <small>%</small></strong>
+            <div class="fuel-bar-track" aria-hidden="true">
+              <div class="fuel-bar-fill" id="fuel-bar-fill"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 로켓 비행 애니메이션 Canvas 영역 -->
+        <div class="canvas-stage" id="canvas-stage">
+          <canvas id="rocket-canvas" aria-label="실시간 로켓 발사 및 노즐 자세 제어 애니메이션"></canvas>
+          <!-- 상태 머신 명령 차단 알림 토스트 (잘못된 단계 명령 시 잠시 표시) -->
+          <div id="command-toast" class="command-toast hidden" role="alert"></div>
+        </div>
+
+        <!-- 하단 자세·노즐 보조 상태바 -->
+        <div class="flight-footer">
+          <div class="flight-footer-item">
+            <span>실제 노즐 각도</span>
+            <strong id="footer-nozzle-angle" class="mono">0.0 도</strong>
+          </div>
+          <div class="flight-footer-item">
+            <span>엔진 출력</span>
+            <strong id="footer-throttle" class="mono">0 %</strong>
+          </div>
+          <div class="flight-footer-item">
+            <span>1단 분리 목표</span>
+            <strong class="mono">70,000 미터</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- --------------------------------------------------------------------
+           [오른쪽 패널] 고장 주입 실험실 & 실시간 블랙박스 로그
+           -------------------------------------------------------------------- -->
+      <section class="panel panel-right" aria-labelledby="panel-lab-title">
+        <div class="panel-header">
+          <h2 id="panel-lab-title">고장 주입 실험실 &amp; 블랙박스</h2>
+          <span class="panel-tag">실시간 실험</span>
+        </div>
+
+        <!-- 발사 시작 / 일시정지 / 리셋 기본 제어 버튼 -->
+        <div class="control-actions">
+          <button id="btn-launch" type="button" class="btn btn-primary">
+            🚀 발사 시작
+          </button>
+          <button id="btn-pause" type="button" class="btn btn-secondary">
+            ⏸️ 일시정지
+          </button>
+          <button id="btn-reset" type="button" class="btn btn-secondary">
+            🔄 리셋
+          </button>
+        </div>
+
+        <!-- 고장 실험 버튼 4개 -->
+        <div class="lab-section">
+          <div class="section-subhead">
+            <span>고장 상황 주입 (비행 중 직접 테스트)</span>
+          </div>
+          <div class="fault-grid">
+            <button id="btn-fault-radiation" type="button" class="fault-btn fault-warn">
+              <span class="fault-btn-title">☢️ 우주 방사선 공격</span>
+              <span class="fault-btn-desc">랜덤 CPU 1대 계산 오류 유발</span>
+            </button>
+            <button id="btn-fault-freeze" type="button" class="fault-btn fault-warn">
+              <span class="fault-btn-title">❄️ CPU 먹통(프리징) 유발</span>
+              <span class="fault-btn-desc">심장박동 중단 · 워치독 테스트</span>
+            </button>
+            <button id="btn-fault-wind" type="button" class="fault-btn fault-caution">
+              <span class="fault-btn-title">💨 강한 돌풍 발생</span>
+              <span class="fault-btn-desc">로켓 기울임 · 노즐 균형 테스트</span>
+            </button>
+            <button id="btn-fault-overheat" type="button" class="fault-btn fault-danger">
+              <span class="fault-btn-title">🔥 연소실 과열 유도</span>
+              <span class="fault-btn-desc">엔진 과열 · 안전 차단 테스트</span>
+            </button>
+          </div>
+
+          <!-- 비상 냉각수 투입 버튼 -->
+          <button id="btn-coolant" type="button" class="coolant-btn">
+            <span class="coolant-btn-left">
+              <strong>💧 비상 냉각수 투입</strong>
+              <small>과열된 연소실을 긴급 냉각합니다</small>
+            </span>
+            <span class="coolant-pill mono" id="coolant-remaining-pill">잔량 100 %</span>
+          </button>
+        </div>
+
+        <!-- 시간순으로 쌓이는 실시간 비행 컴퓨터 블랙박스 로그창 -->
+        <div class="log-section">
+          <div class="section-subhead">
+            <span>실시간 비행 컴퓨터 블랙박스 로그</span>
+            <span class="log-count mono" id="log-count">0 건</span>
+          </div>
+          <div id="blackbox-log" class="blackbox-log" role="log" aria-live="polite"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ========================================================================
+       임무 종료 블랙박스 분석 리포트 팝업 (1단 분리 완료 또는 비상정지 시 자동 표시)
+       ======================================================================== -->
+  <div id="report-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="report-title">
+    <div class="modal-card">
+      <div class="modal-header" id="report-header">
+        <div>
+          <span class="modal-eyebrow" id="report-mode-badge">스페이스X 모드</span>
+          <h2 id="report-title">블랙박스 분석 리포트</h2>
+        </div>
+        <button id="btn-close-report-x" type="button" class="modal-close-x" aria-label="리포트 닫기">
+          ✕
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- 최종 성공 / 실패 요약 배너 -->
+        <div class="report-outcome-banner" id="report-outcome-banner">
+          <strong id="report-outcome-headline">임무 결과</strong>
+          <p id="report-outcome-detail"></p>
+        </div>
+
+        <!-- 핵심 수치 4종 요약 -->
+        <div class="report-metrics">
+          <div class="report-metric">
+            <span>총 비행 시간</span>
+            <strong id="report-flight-time" class="mono">0.0 초</strong>
+          </div>
+          <div class="report-metric">
+            <span>최고 도달 고도</span>
+            <strong id="report-max-altitude" class="mono">0 미터</strong>
+          </div>
+          <div class="report-metric">
+            <span>방사선·고장 방어 성공</span>
+            <strong id="report-defended-total" class="mono">0 회</strong>
+          </div>
+          <div class="report-metric">
+            <span>최고 비행 속도</span>
+            <strong id="report-max-velocity" class="mono">0 초속 미터</strong>
+          </div>
+        </div>
+
+        <!-- 세부 방어 내역 -->
+        <div class="report-breakdown" id="report-breakdown"></div>
+
+        <!-- 주요 블랙박스 마지막 기록 -->
+        <div class="report-logs-wrap">
+          <h3>주요 블랙박스 기록</h3>
+          <ul id="report-recent-logs" class="report-logs"></ul>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-close-report" type="button" class="btn btn-secondary">
+          화면으로 돌아가기
+        </button>
+        <button id="btn-retry-mission" type="button" class="btn btn-primary">
+          🔄 리셋 후 다시 실험하기
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 별도 빌드/서버 없이 로컬 파일(file://)과 GitHub Pages 모두에서 즉시 실행 -->
+  <script src="obc.js"></script>
+  <script src="ui.js"></script>
+</body>
+</html>
