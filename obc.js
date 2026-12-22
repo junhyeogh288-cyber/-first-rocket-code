@@ -158,7 +158,10 @@
       this.status = CPU_STATUS.NORMAL;
       this.computedAngle = 0.0;        // 이 CPU가 계산한 노즐 꺾임 각도(도)
       this.radiationOffset = 0.0;      // 우주 방사선(비트 반전)으로 오염된 오차 값
+      this.faultFrozen = false;        // 내부 프리징 주입 여부 (워치독은 이 값을 직접 보지 않음)
       this.heartbeatCount = 0;         // 누적 심장박동 횟수
+      this.lastSeenHeartbeat = 0;      // 직전 주기에서 워치독이 관측한 심장박동 수
+      this.heartbeatStalled = false;   // 관측된 심장박동 정지 여부
       this.heartbeatPulse = false;     // 화면 깜빡임 애니메이션용 토글 신호
       this.watchdogSilentTime = 0.0;   // 심장박동이 끊긴 경과 시간(초)
       this.isolationTimer = 0.0;       // 방사선 오류 확인 후 재부팅 전환 대기 시간(초)
@@ -177,35 +180,37 @@
      * @returns {number|null}            계산된 노즐 꺾임 각도(도), 응답 불가 시 null
      */
     computeCommand(measuredTilt, measuredTiltRate, mode, engineActive) {
-      // 1) 먹통(프리징) 상태: 심장박동도 멈추고 계산 명령도 보내지 못함
-      if (this.status === CPU_STATUS.FROZEN) {
-        this.computedAngle = null;
-        this.lastVoteRole = '응답 없음';
-        return null;
-      }
-
-      // 2) 재부팅 중인 상태: 운영체제와 제어 로직을 다시 불러오는 중
+      // 1) 재부팅 중인 상태: 운영체제와 제어 로직을 다시 불러오는 중
       if (this.status === CPU_STATUS.REBOOTING) {
         this.computedAngle = null;
         this.lastVoteRole = '재부팅 중';
         return null;
       }
 
-      // 3) 정상 또는 방사선 오류 상태: CPU 자체는 살아있으므로 심장박동 송출
+      // 2) 먹통(프리징) 상태: 심장박동도 멈추고 계산 명령도 보내지 못함
+      if (this.faultFrozen) {
+        this.computedAngle = null;
+        this.lastVoteRole = '응답 없음';
+        return null;
+      }
+
+      // 3) 살아있는 CPU: 심장박동 송출
       this.heartbeatCount += 1;
       this.heartbeatPulse = !this.heartbeatPulse;
-      this.watchdogSilentTime = 0.0;
 
       // 상승 중일 때는 자동 균형 제어(PD 제어)로 로켓 기울기의 반대 방향으로 노즐을 꺾음
       let idealAngle = 0.0;
       if (engineActive) {
-        // 로켓이 오른쪽(+)으로 기울면 노즐을 왼쪽(-)으로 꺾어 수직으로 되돌림
-        const rawCmd = -(mode.kp * measuredTilt + mode.kd * measuredTiltRate);
+        // 스토크 스페이스 모드: 큰 기울기(4도 이상)에서 자세 복원 제어 이득을 15% 강화
+        const gainBoost = mode.adaptiveSafetyMargin && Math.abs(measuredTilt) >= 4.0 ? 1.15 : 1.0;
+        const kpEff = mode.kp * gainBoost;
+        const kdEff = mode.kd * gainBoost;
+        const rawCmd = -(kpEff * measuredTilt + kdEff * measuredTiltRate);
         idealAngle = round1(clamp(rawCmd, -mode.maxGimbalAngle, mode.maxGimbalAngle));
       }
 
-      // 우주 방사선 공격으로 메모리가 오염된 경우 엉뚱한 각도를 계산해 버림!
-      if (this.status === CPU_STATUS.RADIATION_FAULT) {
+      // 내부 status와 무관하게 실제 메모리 오염(radiationOffset)이 있으면 잘못된 값을 출력
+      if (this.radiationOffset !== 0.0) {
         const corrupted = clamp(
           idealAngle + this.radiationOffset,
           -mode.maxGimbalAngle,
@@ -300,6 +305,9 @@
       this.primarySensorHealth = '정상';   // '정상' | '이상 감지(격리)'
       this.backupSensorHealth = '대기';    // '대기' | '활성(운용중)'
       this.activeSensorName = '주 센서';
+      this.primarySensorFaultBias = 0.0;  // 주 자세 센서 오류(스파이크) 모사 값
+      this.lastValidatedTilt = 0.0;       // 직전 주기 정상 검증 기울기(도)
+      this.hasHadGust = false;            // 돌풍 좌우 교대 방향 플래그
       this.adaptiveMarginActive = false;  // 능동 안전 여유폭 조절 가동 여부
       this.adaptiveMarginNote = '기본 여유폭 유지';
       this.effectiveTiltAbort = this.mode.tiltAbortLimit;
@@ -349,10 +357,17 @@
     }
 
     /**
-     * 회사별 비행 컴퓨터 철학 모드 전환
+     * 회사별 비행 컴퓨터 철학 모드 전환 (발사대기 상태에서만 허용)
      */
     setMode(modeId) {
       if (!PHILOSOPHY_MODES[modeId]) return false;
+      if (this.state !== MISSION_STATES.PAD_IDLE) {
+        this.blockCommand(
+          '철학 모드 변경',
+          `비행 컴퓨터 철학은 '발사대기' 단계에서만 변경할 수 있습니다. (현재: ${this.state})`
+        );
+        return false;
+      }
       if (this.modeId === modeId) return true;
 
       this.modeId = modeId;
@@ -568,17 +583,11 @@
         `☢️ 우주 방사선 피격! ${target.name} 메모리 비트 반전 발생 (오차 ${target.radiationOffset > 0 ? '+' : ''}${target.radiationOffset} 도)`
       );
 
-      // 스토크 스페이스 모드: 엄격한 센서 검증으로 방사선 간섭 시 주 센서 -> 예비 센서 전환 시연
+      // 스토크 스페이스 모드: 방사선 간섭 시 주 자세 센서에 실제 스파이크 오차를 주입
+      // (전환과 방어 횟수 집계는 다음 제어 주기의 readValidatedAttitude()가 실제로 검출해 수행)
       if (this.mode.strictSensorValidation && this.primarySensorHealth === '정상') {
-        this.primarySensorHealth = '이상 감지(격리)';
-        this.backupSensorHealth = '활성(운용중)';
-        this.activeSensorName = '예비 센서';
-        this.stats.sensorSwitchCount += 1;
-        this.stats.faultsDefended += 1;
-        this.addLog(
-          '철학',
-          `[스토크 센서 검증] 방사선 간섭으로 주 자세 센서 이상치 감지 → 예비 센서로 0.01초 내 즉시 전환 완료!`
-        );
+        const biasSign = Math.random() < 0.5 ? 1 : -1;
+        this.primarySensorFaultBias = biasSign * 28.0;
       }
 
       // 즉시 다음 제어 주기(0.1초)가 자연스럽게 처리되도록 유지하되, 체감 반응성을 높이기 위해 누적기 보정
@@ -608,6 +617,8 @@
       }
 
       const target = healthyCpus[Math.floor(Math.random() * healthyCpus.length)];
+      target.faultFrozen = true;
+      target.heartbeatStalled = true;
       target.status = CPU_STATUS.FROZEN;
       target.computedAngle = null;
       target.watchdogSilentTime = 0.0;
@@ -634,10 +645,12 @@
         return false;
       }
 
-      // 번갈아 가며 좌우로 강한 돌풍 발생
-      this.windDirection = this.tiltAngle >= 0 ? 1 : -1;
-      if (Math.abs(this.tiltAngle) < 1.5) {
+      // 번갈아 가며 좌우로 강한 돌풍 발생 (한쪽으로만 계속 누적되지 않도록 교대)
+      if (!this.hasHadGust) {
         this.windDirection = Math.random() < 0.5 ? 1 : -1;
+        this.hasHadGust = true;
+      } else {
+        this.windDirection = -this.windDirection;
       }
 
       // 로켓에 강한 회전 충격과 순간 횡풍 토크 주입
@@ -656,14 +669,13 @@
         `💨 강한 돌풍 발생! 로켓이 ${dirText}으로 급격히 기울어집니다. 자동 노즐 균형 제어 작동!`
       );
 
-      // 스토크 스페이스 모드: 돌풍 감지 시 능동 안전 여유폭 및 자세 제어 강화
+      // 스토크 스페이스 모드: 중단 한계를 느슨하게 풀지 않고 자세 복원 제어 이득을 자동 강화
       if (this.mode.adaptiveSafetyMargin) {
         this.adaptiveMarginActive = true;
-        this.effectiveTiltAbort = this.mode.tiltAbortLimit + 2.0; // 능동 제어로 허용 여유폭 보강
-        this.adaptiveMarginNote = '돌풍 대응: 제어 응답 강화 · 기울기 여유폭 보강';
+        this.adaptiveMarginNote = '돌풍 대응: 자세 복원 제어 이득 15% 자동 강화';
         this.addLog(
           '철학',
-          '[스토크 능동 제어] 돌풍 감지 → 자세 제어 여유폭을 자동 조절하여 안정성을 확보합니다.'
+          '[스토크 능동 제어] 돌풍 감지 → 중단 한계는 유지한 채 자세 복원 제어 응답을 강화합니다.'
         );
       }
 
@@ -929,12 +941,14 @@
      */
     updateCpuTimers(dt) {
       this.cpus.forEach((cpu) => {
-        // A. 먹통(프리징) 상태 감시: 심장박동이 멈춘 시간을 워치독이 측정
-        if (cpu.status === CPU_STATUS.FROZEN) {
+        // A. 관측 기반 워치독 감시: 심장박동이 멈춘(heartbeatStalled) 시간을 측정
+        if (cpu.status !== CPU_STATUS.REBOOTING && cpu.heartbeatStalled) {
           cpu.watchdogSilentTime += dt;
           if (cpu.watchdogSilentTime >= this.mode.watchdogTimeout) {
             // 워치독 발동! 먹통이 된 CPU를 즉시 강제 재부팅
             cpu.status = CPU_STATUS.REBOOTING;
+            cpu.faultFrozen = false;
+            cpu.heartbeatStalled = false;
             cpu.rebootTotal = this.mode.rebootDuration;
             cpu.rebootRemaining = this.mode.rebootDuration;
             cpu.watchdogSilentTime = 0;
@@ -950,7 +964,7 @@
           }
         }
 
-        // B. 방사선 오류 격리 후 재부팅 진입 타이머
+        // B. 투표 불일치 격리 후 재부팅 진입 타이머
         if (cpu.status === CPU_STATUS.RADIATION_FAULT && cpu.isIsolated) {
           cpu.isolationTimer -= dt;
           if (cpu.isolationTimer <= 0) {
@@ -963,6 +977,8 @@
             cpu.rebootRemaining = remainingBoot;
             cpu.computedAngle = null;
             cpu.radiationOffset = 0;
+            cpu.faultFrozen = false;
+            cpu.heartbeatStalled = false;
             cpu.lastVoteRole = '재부팅 중';
 
             this.addLog(
@@ -979,8 +995,11 @@
             cpu.status = CPU_STATUS.NORMAL;
             cpu.rebootRemaining = 0;
             cpu.radiationOffset = 0;
+            cpu.faultFrozen = false;
+            cpu.heartbeatStalled = false;
             cpu.isIsolated = false;
             cpu.watchdogSilentTime = 0;
+            cpu.lastSeenHeartbeat = cpu.heartbeatCount;
             cpu.lastVoteRole = '복구 완료';
 
             this.addLog('정상', `✅ ${cpu.name} 재부팅 및 자가진단 완료! 3중화 투표 대열에 복귀했습니다.`);
@@ -990,39 +1009,90 @@
     }
 
     /**
+     * 이중화 자세 센서(주 센서 vs 예비 센서) 값 검증 및 자동 전환
+     */
+    readValidatedAttitude() {
+      const primaryTilt = this.tiltAngle + this.primarySensorFaultBias;
+      const primaryRate = this.tiltVelocity + this.primarySensorFaultBias * 0.5;
+      const backupTilt = this.tiltAngle;
+      const backupRate = this.tiltVelocity;
+
+      if (this.mode.strictSensorValidation && this.primarySensorHealth === '정상') {
+        const suddenJump = Math.abs(primaryTilt - this.lastValidatedTilt) > 15.0;
+        const mismatchBackup = Math.abs(primaryTilt - backupTilt) > 5.0;
+        if (suddenJump || mismatchBackup) {
+          this.primarySensorHealth = '이상 감지(격리)';
+          this.backupSensorHealth = '활성(운용중)';
+          this.activeSensorName = '예비 센서';
+          this.stats.sensorSwitchCount += 1;
+          this.stats.faultsDefended += 1;
+          this.addLog(
+            '철학',
+            `[스토크 센서 검증] 주 자세 센서 이상치(${primaryTilt.toFixed(1)} 도) 감지 → 예비 센서(${backupTilt.toFixed(1)} 도)로 즉시 전환 완료!`
+          );
+        }
+      }
+
+      const useBackup = this.activeSensorName === '예비 센서';
+      const chosenTilt = useBackup ? backupTilt : primaryTilt;
+      const chosenRate = useBackup ? backupRate : primaryRate;
+      this.lastValidatedTilt = chosenTilt;
+      return { tilt: chosenTilt, rate: chosenRate };
+    }
+
+    /**
      * [원리 2 & 4] 0.1초마다 실행되는 비행 컴퓨터(OBC) 핵심 제어 주기
-     *   1) CPU 3대의 노즐 각도 독립 계산
-     *   2) 3중화 다수결 투표 (TMR)
-     *   3) 이상 CPU 자동 격리 및 3대 불일치 시 비상정지
+     *   1) 이중화 센서 검증 및 선택
+     *   2) CPU 3대의 노즐 각도 독립 계산 + 심장박동 관측
+     *   3) 3중화 다수결 투표 (TMR) — 이행성 보정 & 관측 기반 격리
      *   4) 자동 균형·온도 안전 감시 및 회사별 철학 규칙 적용
      */
     runObcControlCycle() {
       const engineActive = this.state === MISSION_STATES.ASCENT;
+      const sensed = this.readValidatedAttitude();
 
-      // 1단계: 3대의 가상 CPU가 각각 로켓 기울기를 읽고 노즐 꺾임 각도를 독립 계산
-      const c1 = this.cpus[0].computeCommand(this.tiltAngle, this.tiltVelocity, this.mode, engineActive);
-      const c2 = this.cpus[1].computeCommand(this.tiltAngle, this.tiltVelocity, this.mode, engineActive);
-      const c3 = this.cpus[2].computeCommand(this.tiltAngle, this.tiltVelocity, this.mode, engineActive);
+      // 1단계: 3대의 가상 CPU가 각각 센서 값을 읽고 노즐 꺾임 각도를 독립 계산
+      this.cpus.forEach((cpu) => {
+        cpu.computeCommand(sensed.tilt, sensed.rate, this.mode, engineActive);
+      });
+
+      // 1.5단계: 관측 기반 심장박동 감독 (내부 faultFrozen/FROZEN 플래그를 직접 읽지 않음)
+      const observedCmds = this.cpus.map((cpu) => {
+        if (cpu.status === CPU_STATUS.REBOOTING) return null;
+        if (cpu.heartbeatCount !== cpu.lastSeenHeartbeat) {
+          cpu.lastSeenHeartbeat = cpu.heartbeatCount;
+          cpu.watchdogSilentTime = 0.0;
+          cpu.heartbeatStalled = false;
+          return cpu.computedAngle;
+        }
+        cpu.heartbeatStalled = true;
+        cpu.computedAngle = null;
+        if (cpu.status === CPU_STATUS.NORMAL) {
+          cpu.status = CPU_STATUS.FROZEN;
+          cpu.lastVoteRole = '응답 없음';
+        }
+        return null;
+      });
+
+      const [c1, c2, c3] = observedCmds;
 
       // 2단계: 3중화 다수결 투표 (TMR: Triple Modular Redundancy)
-      // 핵심 투표 규칙:
       //   if (cpu1_cmd == cpu2_cmd) execute(cpu1_cmd);
       //   else if (cpu2_cmd == cpu3_cmd) execute(cpu2_cmd);
       //   else if (cpu1_cmd == cpu3_cmd) execute(cpu1_cmd);
       //   else trigger_safe_abort();
       const isValid = (v) => typeof v === 'number' && !Number.isNaN(v);
-      const eq = (a, b) => isValid(a) && isValid(b) && Math.abs(a - b) < 0.05;
+      const eq = (a, b) => isValid(a) && isValid(b) && Math.abs(a - b) <= 0.1 + 1e-6;
 
       const match12 = eq(c1, c2);
       const match23 = eq(c2, c3);
       const match13 = eq(c1, c3);
 
       let adopted = null;
-      let minorityCpuIndex = -1;
 
-      if (match12 && match23) {
-        // 3대 모두 만장일치!
-        adopted = c1;
+      if ((match12 && match23) || (match12 && match13) || (match23 && match13)) {
+        // 3대 모두 만장일치 (이행 경계 시 양쪽과 모두 일치하는 중앙값 채택)
+        adopted = match12 && match23 ? c2 : match12 && match13 ? c1 : c3;
         this.cpus.forEach((cpu) => {
           cpu.lastVoteRole = '만장일치';
         });
@@ -1032,31 +1102,24 @@
           adoptedAngle: adopted,
           agreedCpus: ['CPU-1', 'CPU-2', 'CPU-3'],
           isolatedCpu: null,
-          summary: `CPU-1, CPU-2, CPU-3 모두 ${adopted.toFixed(1)} 도로 일치하여 명령을 채택했습니다.`
+          summary: `CPU-1, CPU-2, CPU-3 모두 ${adopted.toFixed(1)} 도 범위로 일치하여 명령을 채택했습니다.`
         };
       } else if (match12) {
-        // CPU-1과 CPU-2 일치 -> CPU-3 격리
         adopted = c1;
-        minorityCpuIndex = 2;
         this.cpus[0].lastVoteRole = '다수 채택';
         this.cpus[1].lastVoteRole = '다수 채택';
         this.handleMinorityCpu(2, adopted, ['CPU-1', 'CPU-2']);
       } else if (match23) {
-        // CPU-2와 CPU-3 일치 -> CPU-1 격리
         adopted = c2;
-        minorityCpuIndex = 0;
         this.cpus[1].lastVoteRole = '다수 채택';
         this.cpus[2].lastVoteRole = '다수 채택';
         this.handleMinorityCpu(0, adopted, ['CPU-2', 'CPU-3']);
       } else if (match13) {
-        // CPU-1과 CPU-3 일치 -> CPU-2 격리
         adopted = c1;
-        minorityCpuIndex = 1;
         this.cpus[0].lastVoteRole = '다수 채택';
         this.cpus[2].lastVoteRole = '다수 채택';
         this.handleMinorityCpu(1, adopted, ['CPU-1', 'CPU-3']);
       } else {
-        // 3대의 의견이 모두 다르거나(또는 2대 이상 응답 불가) 과반수 확보 실패!
         this.lastVote = {
           status: '투표 불일치',
           level: 'danger',
@@ -1069,9 +1132,10 @@
         if (this.state === MISSION_STATES.PAD_IDLE) {
           this.lastVote.status = '점검 보류';
           this.lastVote.summary = '발사대기 점검 중 2대 이상 이상 감지 — 자동 복구 완료까지 발사 보류';
-          // 발사대기 중 테스트로 2대 이상 오류를 유발한 경우에도 자동 격리·재부팅이 동작하도록 처리
           this.cpus.forEach((cpu) => {
-            if (cpu.status === CPU_STATUS.RADIATION_FAULT && !cpu.isIsolated) {
+            const hasNumeric = typeof cpu.computedAngle === 'number' && !Number.isNaN(cpu.computedAngle);
+            if (hasNumeric && !cpu.isIsolated && cpu.status !== CPU_STATUS.REBOOTING) {
+              cpu.status = CPU_STATUS.RADIATION_FAULT;
               cpu.isIsolated = true;
               cpu.isolationTimer = this.mode.isolationHold;
               cpu.lastVoteRole = '오류 격리';
@@ -1090,22 +1154,38 @@
         this.adoptedNozzleAngle = adopted;
       }
 
+      // 스토크 모드 능동 여유폭 자동 복귀 (돌풍/과열 해소 시 정상 상태로 환원)
+      if (
+        this.mode.adaptiveSafetyMargin &&
+        this.adaptiveMarginActive &&
+        !this.overheatActive &&
+        this.chamberTemp < this.mode.tempWarnLimit - 80 &&
+        Math.abs(this.tiltAngle) < 2.0 &&
+        this.gustVisualTimer <= 0
+      ) {
+        this.adaptiveMarginActive = false;
+        this.throttle = 1.0;
+        this.adaptiveMarginNote = '정상 범위 복귀 · 기본 여유폭 유지';
+      }
+
       // 3단계: 안전 감시 (기울기 한계, 연소실 온도 한계, 정통 항공우주 모드의 복합 경고 판단)
       if (engineActive) {
         this.evaluateSafetyLimits();
       } else {
-        // 상승 전에는 CPU 이상 여부만 경고 배열에 반영
         this.activeWarnings = this.collectActiveWarnings(false);
       }
     }
 
     /**
-     * 다수결 투표에서 소수 의견(방사선 오류) 또는 무응답(먹통/재부팅)인 CPU 1대 처리
+     * 다수결 투표에서 소수 의견(관측된 이상 값) 또는 무응답(먹통/재부팅)인 CPU 1대 처리
      */
     handleMinorityCpu(cpuIndex, adoptedAngle, agreedNames) {
       const badCpu = this.cpus[cpuIndex];
+      const hasNumericOutput =
+        typeof badCpu.computedAngle === 'number' && !Number.isNaN(badCpu.computedAngle);
 
-      if (badCpu.status === CPU_STATUS.RADIATION_FAULT) {
+      if (hasNumericOutput) {
+        badCpu.status = CPU_STATUS.RADIATION_FAULT;
         badCpu.lastVoteRole = '오류 격리';
         if (!badCpu.isIsolated) {
           badCpu.isIsolated = true;
@@ -1126,8 +1206,7 @@
           summary: `${agreedNames.join(', ')} 일치(${adoptedAngle.toFixed(1)} 도) 채택 · 이상 값을 낸 ${badCpu.name} 격리 후 재부팅 예정`
         };
       } else {
-        // 먹통 또는 재부팅 중이어서 빠진 경우
-        badCpu.lastVoteRole = badCpu.status === CPU_STATUS.FROZEN ? '응답 없음' : '재부팅 중';
+        badCpu.lastVoteRole = badCpu.status === CPU_STATUS.REBOOTING ? '재부팅 중' : '응답 없음';
         this.lastVote = {
           status: '2대 다수결 채택',
           level: 'warning',
@@ -1330,7 +1409,7 @@
     }
   }
 
-  // 전역 네임스페이스(window.RocketOBC)로 내보내어 별도 빌드 없이 바로 사용 가능
+  // 브라우저(window)와 Node.js 테스트 환경(globalThis) 모두에서 그대로 로드 가능
   global.RocketOBC = {
     MISSION_STATES,
     ALLOWED_TRANSITIONS,
@@ -1339,4 +1418,4 @@
     TARGET_SEPARATION_ALTITUDE,
     RocketOBCSimulator
   };
-})(window);
+})(typeof window !== 'undefined' ? window : globalThis);

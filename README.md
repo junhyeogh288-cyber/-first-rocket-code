@@ -82,11 +82,13 @@ else                           trigger_safe_abort(); // 3대 모두 불일치 �
 │   ├── obs_config.h                  #   하드웨어 핀맵, 고정소수점 상수, 철학별 안전 한계치
 │   ├── obs_core.h                    #   센서 패킷, 3중화 CPU 노드, 순환 블랙박스 구조체
 │   ├── obs_core.c                    #   상태 머신, TMR 투표기, 워치독, 이중 센서, PD 노즐 제어
-│   └── main_sim.c                    #   6종 자동 검증 테스트 러너 (gcc로 즉시 실행)
+│   └── main_sim.c                    #   12종 자동 검증 테스트 러너 (gcc로 즉시 실행)
 ├── obs_hardware/                     # 중앙 장치 OBS(OBC) FPGA 하드웨어 회로 및 보드 설계서
 │   ├── tmr_voter_watchdog.v          #   합성 가능한 Verilog-2001 3중화 투표기·3채널 워치독·차단 릴레이
-│   ├── tb_tmr_voter_watchdog.v       #   하드웨어 회로 5종 자동 검증 테스트벤치 (iverilog)
+│   ├── tb_tmr_voter_watchdog.v       #   하드웨어 회로 9종 자동 검증 테스트벤치 (iverilog)
 │   └── hardware_wiring.md            #   블록도, MCU↔FPGA 핀맵, 3중화 전원, 권장 부품표(BOM)
+├── tests/                            # 웹 시뮬레이터 자동 단위 테스트
+│   └── test_obc.js                   #   7종 obc.js 로직 테스트 (Node.js로 즉시 실행)
 └── README.md                         # 프로젝트 소개 및 실행 가이드
 ```
 
@@ -100,19 +102,24 @@ else                           trigger_safe_abort(); // 3대 모두 불일치 �
 1. 이 저장소를 다운로드(또는 `git clone`)합니다.
 2. `index.html` 파일을 더블 클릭해 브라우저에서 바로 엽니다.
 
-### 2. 중앙 장치 OBS 임베디드 C 소프트웨어 컴파일 및 테스트
+### 2. 웹 시뮬레이터 로직(obc.js) 자동 테스트
 ```bash
-gcc -Wall -Wextra -std=c99 obs_software/obs_core.c obs_software/main_sim.c -o obs_test
+node tests/test_obc.js
+```
+
+### 3. 중앙 장치 OBS 임베디드 C 소프트웨어 컴파일 및 테스트
+```bash
+gcc -O2 -Wall -Wextra -Wconversion -std=c99 obs_software/obs_core.c obs_software/main_sim.c -o obs_test
 ./obs_test
 ```
 
-### 3. 중앙 장치 OBS FPGA Verilog 하드웨어 시뮬레이션 테스트
+### 4. 중앙 장치 OBS FPGA Verilog 하드웨어 시뮬레이션 테스트
 ```bash
 iverilog -g2001 -Wall -o voter_sim obs_hardware/tmr_voter_watchdog.v obs_hardware/tb_tmr_voter_watchdog.v
 vvp voter_sim
 ```
 
-### 4. GitHub Pages로 무료 웹사이트 배포하기
+### 5. GitHub Pages로 무료 웹사이트 배포하기
 1. GitHub 저장소 상단 **Settings** → 왼쪽 메뉴 **Pages**로 이동합니다.
 2. **Source**에서 `Deploy from a branch`를 선택하고, 브랜치를 `main` (`/ (root)`)으로 설정한 뒤 **Save**를 누릅니다.
 3. 잠시 후 생성되는 `https://<사용자명>.github.io/<저장소명>/` 주소로 누구나 접속할 수 있습니다.

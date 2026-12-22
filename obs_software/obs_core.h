@@ -39,6 +39,7 @@ typedef struct {
     bool          cmd_valid;           /* 이번 주기에 유효한 명령을 냈는지 여부 */
     int16_t       radiation_err_x10;   /* 방사선 오류 주입 시 오차값 */
     uint32_t      heartbeat_count;     /* 누적 심장박동 수 */
+    uint32_t      last_seen_heartbeat; /* 직전 제어 주기에서 워치독이 확인한 심장박동 수 */
     uint16_t      watchdog_silent_ms;  /* 심장박동이 끊긴 경과 시간 (ms) */
     uint16_t      reboot_remaining_ms; /* 재부팅 완료까지 남은 시간 (ms) */
     bool          reset_pin_low;       /* 하드웨어 리셋 핀 구동 여부 (true = LOW 리셋중) */
@@ -115,6 +116,7 @@ const char *obs_state_name(OBS_State state);
 bool obs_is_transition_allowed(OBS_State from, OBS_State to);
 bool obs_transition_state(OBS_System *sys, OBS_State next_state, const char *reason);
 bool obs_command_launch(OBS_System *sys);
+bool obs_command_clear_pad_abort(OBS_System *sys);
 bool obs_command_coolant(OBS_System *sys);
 void obs_trigger_safe_abort(OBS_System *sys, const char *reason);
 

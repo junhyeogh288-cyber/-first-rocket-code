@@ -10,27 +10,27 @@
 ```mermaid
 flowchart LR
     subgraph SENSORS["이중화 센서 계통"]
-        IMU1["주 자세 센서\n(Primary IMU · SPI)"]
-        IMU2["예비 자세 센서\n(Backup IMU · SPI)"]
-        TEMP["연소실 열전대\n(Thermocouple + ADC)"]
+        IMU1["주 자세 센서 (Primary IMU · SPI)"]
+        IMU2["예비 자세 센서 (Backup IMU · SPI)"]
+        TEMP["연소실 열전대 (Thermocouple + ADC)"]
     end
 
     subgraph CPUS["3중화 비행 컴퓨터 (C 펌웨어)"]
-        C1["CPU-1\n(MCU / Cortex-R5)"]
-        C2["CPU-2\n(MCU / Cortex-R5)"]
-        C3["CPU-3\n(MCU / Cortex-R5)"]
+        C1["CPU-1 (MCU / Cortex-R5)"]
+        C2["CPU-2 (MCU / Cortex-R5)"]
+        C3["CPU-3 (MCU / Cortex-R5)"]
     end
 
     subgraph FPGA["중앙 FPGA 중재기 (tmr_voter_watchdog.v)"]
-        WD["3채널 하드웨어 워치독\n(심장박동 감시 -> 리셋 핀)"]
-        VOTER["3중화 다수결 투표기\n(1클럭 병렬 비교)"]
-        INTERLOCK["안전 차단 인터록\n(과열·기울기·복합 경고)"]
+        WD["3채널 하드웨어 워치독 (심장박동 감시 -> 리셋 핀)"]
+        VOTER["3중화 다수결 투표기 (CDC 동기화 · 병렬 비교)"]
+        INTERLOCK["안전 차단 인터록 (과열·기울기·복합 경고)"]
     end
 
     subgraph ACTUATORS["구동기 및 안전 차단 장치"]
-        PWM["엔진 노즐 유압 구동기\n(±15도 PWM/CAN)"]
-        VALVE["주 엔진 추진제 밸브\n(Engine Enable 릴레이)"]
-        ABORT["비상정지 안전 차단 릴레이\n(Safe Abort 래치)"]
+        PWM["엔진 노즐 유압 구동기 (±15도 PWM/CAN)"]
+        VALVE["주 엔진 추진제 밸브 (Engine Enable 릴레이)"]
+        ABORT["비상정지 안전 차단 릴레이 (Safe Abort 래치)"]
         COOL["비상 냉각수 솔레노이드"]
     end
 
@@ -74,6 +74,9 @@ flowchart LR
 2. **하드웨어 페일세이프 (Fail-Safe Engine Cutoff)**
    - 주 엔진 밸브는 `engine_enable_out == 1`일 때만 열리는 **상시 닫힘(Normally-Closed)** 솔레노이드/파이로 밸브를 사용합니다.
    - 따라서 중앙 장치 전원이 완전히 끊기거나 FPGA가 `safe_abort_out = 1`을 걸면 물리적으로 즉시 추진제 공급이 차단됩니다.
+3. **비동기 신호 동기화 및 글리치 필터 (`tmr_voter_watchdog.v`)**
+   - 서로 다른 클럭 도메인의 MCU에서 들어오는 모든 단일 비트 입력에는 **2단 동기화 플립플롭(CDC Synchronizer)**을 배치해 메타스테이빌리티 전파를 억제합니다.
+   - 16비트 노즐 명령 버스는 **2클럭 연속 동일할 때만 래치를 갱신**해 버스 전이 도중의 잘못된 값을 차단하고, 소수 격리(`ISOLATE_FILTER_CYCLES = 2`) 및 전원 불일치 비상정지(`DISAGREE_FILTER_CYCLES = 3`)에도 연속 확인 필터를 적용해 1클럭 잡음으로 인한 오차단을 막습니다.
 
 ---
 

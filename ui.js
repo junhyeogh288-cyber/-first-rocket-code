@@ -514,8 +514,9 @@
     ctx.save();
     ctx.translate(0, 72); // 노즐 회전축 (짐벌 피벗)
 
-    // 사용자가 눈으로 노즐 움직임을 또렷하게 볼 수 있도록 실제 각도를 1.5배 강조 회전
-    const visualNozzleRad = (snap.actualNozzleAngle * 1.5 * Math.PI) / 180;
+    // 로켓이 오른쪽(+)으로 기울면 노즐은 왼쪽(-) 명령을 받아 배기 화염을 왼쪽으로 분사
+    // (Canvas +Y 화염 벡터는 양수 회전 시 왼쪽(-X)으로 기울어지므로 부호를 반전)
+    const visualNozzleRad = (-snap.actualNozzleAngle * 1.5 * Math.PI) / 180;
     ctx.rotate(visualNozzleRad);
 
     // 엔진 노즐 벨(Bell)
@@ -624,7 +625,8 @@
       const nozzleWorldY = ry + Math.cos(tiltRad) * 90;
       const count = snap.altitude < 220 ? 3 : 2;
       for (let i = 0; i < count; i++) {
-        const totalAngle = tiltRad + (snap.actualNozzleAngle * 1.4 * Math.PI) / 180;
+        // drawRocketAssembly의 visualNozzleRad = (-actualNozzleAngle * 1.5)와 동일한 월드 분사각
+        const totalAngle = tiltRad - (snap.actualNozzleAngle * 1.5 * Math.PI) / 180;
         const speed = 120 + Math.random() * 90;
         particles.push({
           x: nozzleWorldX + (Math.random() - 0.5) * 10,
@@ -811,6 +813,17 @@
     dom.missionClock.textContent = `${snap.missionTime.toFixed(1)} 초`;
     dom.headerDefendedCount.textContent = `${snap.stats.faultsDefended} 회`;
     dom.btnOpenReport.classList.toggle('hidden', !snap.missionEnded);
+
+    // 비행 중(발사대기 이외) 철학 모드 변경 잠금 UI 동기화
+    const modeLocked = snap.state !== MISSION_STATES.PAD_IDLE;
+    dom.modeButtons.forEach((b) => {
+      const active = b.dataset.mode === snap.mode.id;
+      b.classList.toggle('active', active);
+      b.classList.toggle('locked', modeLocked && !active);
+      b.setAttribute('aria-selected', String(active));
+      b.setAttribute('aria-disabled', String(modeLocked));
+    });
+    dom.modeDescription.textContent = snap.mode.description;
 
     // 2) 상태 머신 진행줄 업데이트
     const order = [
@@ -1154,7 +1167,7 @@
       const targetMode = btn.dataset.mode;
       if (!PHILOSOPHY_MODES[targetMode]) return;
 
-      sim.setMode(targetMode);
+      if (!sim.setMode(targetMode)) return;
       dom.modeButtons.forEach((b) => {
         const active = b.dataset.mode === targetMode;
         b.classList.toggle('active', active);

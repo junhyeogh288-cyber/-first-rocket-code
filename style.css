@@ -206,6 +206,17 @@ body {
   color: var(--text-primary);
 }
 
+.mode-btn.locked {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mode-btn.locked:hover {
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+
 .mode-btn-name {
   font-size: 13px;
   font-weight: 700;
