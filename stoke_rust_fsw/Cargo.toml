@@ -1,0 +1,7 @@
+[package]
+name = "stoke_rust_fsw"
+version = "0.1.0"
+edition = "2021"
+description = "스토크 스페이스(Stoke Space) 스타일 2단 재사용 로켓 Rust 비행 소프트웨어 시뮬레이터"
+
+[dependencies]

@@ -1,0 +1,168 @@
+//! ============================================================================
+//! thermal_shield.rs — 능동 냉각 금속 열차폐막 온도 제어기
+//! ============================================================================
+//!
+//! 스토크 스페이스의 2단 로켓은 매번 교체해야 하는 타일 대신,
+//! 내부로 차가운 냉각제(수소)를 순환시키는 '능동 냉각 금속 열차폐막'을 사용합니다.
+//! 대기권 재진입 시 공기 마찰로 온도가 급상승하면 냉각 유량 밸브를
+//! 0% ~ 100%까지 자동으로 더 크게 열어 열차폐막을 섭씨 1,200도 이하로 방어합니다.
+
+use std::fmt;
+
+/// 금속 열차폐막 안전 한계 온도 (섭씨 1,200도 초과 시 즉시 비상안전모드)
+pub const SAFE_TEMP_LIMIT_C: f64 = 1200.0;
+/// 능동 냉각 밸브를 점진적으로 열기 시작하는 온도 (섭씨 300도)
+pub const COOLING_START_TEMP_C: f64 = 300.0;
+/// 능동 냉각 밸브를 100% 전면 개방하는 고온 구간 기준 (섭씨 1,000도)
+pub const FULL_COOLING_TEMP_C: f64 = 1000.0;
+
+/// 열차폐막 제어 모드
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalMode {
+    /// 저온 대기 (냉각 최소/차단)
+    Standby,
+    /// 온도에 비례해 유량을 조절하는 능동 냉각 상태
+    ActiveCooling,
+    /// 재진입 최고 발열 구간 방어를 위해 밸브를 100% 연 상태
+    MaxCoolingDefense,
+}
+
+impl ThermalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThermalMode::Standby => "냉각 대기",
+            ThermalMode::ActiveCooling => "능동 냉각",
+            ThermalMode::MaxCoolingDefense => "최대 냉각 방어",
+        }
+    }
+}
+
+/// 열차폐막 제어 오류
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThermalError {
+    /// 온도 값이 숫자가 아님 (NaN / 무한대)
+    InvalidTemperature(f64),
+    /// 냉각제가 완전히 고갈되어 더 이상 열차폐막을 식힐 수 없음
+    CoolantDepleted,
+    /// 안전 한계(섭씨 1,200도)를 초과한 과열 비상 상황
+    OverheatEmergency {
+        measured_temp_c: f64,
+        safe_limit_c: f64,
+    },
+}
+
+impl fmt::Display for ThermalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ThermalError::InvalidTemperature(t) => {
+                write!(f, "유효하지 않은 열차폐막 온도 값: {}", t)
+            }
+            ThermalError::CoolantDepleted => {
+                write!(f, "열차폐막 냉각제 고갈 — 능동 냉각 유지 불가")
+            }
+            ThermalError::OverheatEmergency {
+                measured_temp_c,
+                safe_limit_c,
+            } => write!(
+                f,
+                "열차폐막 과열 비상! 측정 온도 {:.1} 섭씨 (안전 한계 {:.1} 섭씨 초과)",
+                measured_temp_c, safe_limit_c
+            ),
+        }
+    }
+}
+
+/// 열차폐막 제어 계산 결과
+#[derive(Debug, Clone)]
+pub struct ThermalControlOutput {
+    /// 계산된 냉각 유량 밸브 개방률 (0% ~ 100%)
+    pub valve_open_pct: f64,
+    /// 이번 단계에서 냉각 순환이 제거할 수 있는 열량 (섭씨 환산)
+    pub cooling_power_c: f64,
+    /// 남은 냉각제 잔량 (0% ~ 100%)
+    pub coolant_remaining_pct: f64,
+    /// 현재 열차폐막 제어 모드
+    pub mode: ThermalMode,
+}
+
+/// 능동 냉각 금속 열차폐막 제어기
+#[derive(Debug, Clone)]
+pub struct ThermalShieldController {
+    valve_open_pct: f64,
+    coolant_remaining_pct: f64,
+}
+
+impl Default for ThermalShieldController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThermalShieldController {
+    pub fn new() -> Self {
+        Self {
+            valve_open_pct: 0.0,
+            coolant_remaining_pct: 100.0,
+        }
+    }
+
+    pub fn coolant_remaining_pct(&self) -> f64 {
+        self.coolant_remaining_pct
+    }
+
+    /// 측정된 열차폐막 온도(섭씨)와 재진입 여부에 따라 냉각 밸브 개방률을 결정합니다.
+    pub fn update(
+        &mut self,
+        measured_temp_c: f64,
+        is_reentry: bool,
+    ) -> Result<ThermalControlOutput, ThermalError> {
+        if !measured_temp_c.is_finite() {
+            return Err(ThermalError::InvalidTemperature(measured_temp_c));
+        }
+
+        // 안전 한계치(섭씨 1,200도)를 먼저 검사해, 초과 시 즉시 비상 오류를 반환합니다.
+        if measured_temp_c > SAFE_TEMP_LIMIT_C {
+            self.valve_open_pct = 100.0;
+            return Err(ThermalError::OverheatEmergency {
+                measured_temp_c,
+                safe_limit_c: SAFE_TEMP_LIMIT_C,
+            });
+        }
+
+        let (valve_open_pct, mode) = if !is_reentry && measured_temp_c < COOLING_START_TEMP_C {
+            (0.0, ThermalMode::Standby)
+        } else if measured_temp_c <= COOLING_START_TEMP_C {
+            if is_reentry {
+                (10.0, ThermalMode::ActiveCooling)
+            } else {
+                (0.0, ThermalMode::Standby)
+            }
+        } else if measured_temp_c >= FULL_COOLING_TEMP_C {
+            (100.0, ThermalMode::MaxCoolingDefense)
+        } else {
+            // 섭씨 300도(10%) ~ 1,000도(100%) 구간을 선형 비례로 매끄럽게 개방
+            let ratio =
+                (measured_temp_c - COOLING_START_TEMP_C) / (FULL_COOLING_TEMP_C - COOLING_START_TEMP_C);
+            let open = (10.0 + ratio * 90.0).clamp(10.0, 100.0);
+            (open, ThermalMode::ActiveCooling)
+        };
+
+        if valve_open_pct > 0.0 && self.coolant_remaining_pct <= 0.0 {
+            return Err(ThermalError::CoolantDepleted);
+        }
+
+        // 재진입 15단계 동안 최대 냉각해도 충분한 예비 잔량(50% 이상)이 남도록 설계
+        let usage = (valve_open_pct / 100.0) * 3.8;
+        self.coolant_remaining_pct = (self.coolant_remaining_pct - usage).max(0.0);
+        self.valve_open_pct = valve_open_pct;
+
+        let cooling_power_c = (valve_open_pct / 100.0) * 260.0;
+
+        Ok(ThermalControlOutput {
+            valve_open_pct,
+            cooling_power_c,
+            coolant_remaining_pct: self.coolant_remaining_pct,
+            mode,
+        })
+    }
+}
