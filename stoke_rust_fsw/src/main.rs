@@ -6,7 +6,10 @@
 //! 모든 센서 읽기, 추력기 계산, 열차폐막 제어, 상태 전환은 `.unwrap()` / `.expect()` 없이
 //! 오직 `Result`와 `match`로만 안전하게 처리합니다.
 
+mod physics_sim;
+mod replay_export;
 mod sensors;
+mod soosim_v1;
 mod state;
 mod thermal_shield;
 mod thruster_ring;
@@ -24,6 +27,8 @@ pub struct StepTelemetry {
     pub velocity_mps: f64,
     pub shield_temp_c: f64,
     pub temp_channel: SensorChannel,
+    pub tilt_channel: SensorChannel,
+    pub pitch_channel: SensorChannel,
     pub tilt_deg: f64,
     pub thermal: ThermalControlOutput,
     pub thrusters: ThrusterCommand,
@@ -95,11 +100,7 @@ impl StokeFlightComputer {
         reason
     }
 
-    /// 비행 제어 1단계 실행:
-    ///   0) 비상안전모드/추력기 차단 래치 및 고도·속도 입력 유효성 검사
-    ///   1) 이중화 온도·기울기 센서 읽기 & 자동 페일오버
-    ///   2) 능동 냉각 열차폐막 밸브 계산 & 과열 감시
-    ///   3) 8기 원형 추력기 차동 추력 및 엔진 아웃 보상 계산 (지상 단계는 0% 강제)
+    /// 1축 호환 비행 제어 1단계 실행 (내부적으로 2축 제어기에 앞뒤 기울기 0도로 위임)
     pub fn step_control(
         &mut self,
         altitude_m: f64,
@@ -107,6 +108,35 @@ impl StokeFlightComputer {
         true_temp_c: f64,
         true_tilt_deg: f64,
         true_tilt_rate_deg_s: f64,
+        base_throttle_pct: f64,
+    ) -> Result<StepTelemetry, String> {
+        self.step_control_2axis(
+            altitude_m,
+            velocity_mps,
+            true_temp_c,
+            0.0,
+            0.0,
+            true_tilt_deg,
+            true_tilt_rate_deg_s,
+            base_throttle_pct,
+        )
+    }
+
+    /// 2축(앞뒤 피치·좌우 롤) 비행 제어 1단계 실행:
+    ///   0) 비상안전모드/추력기 차단 래치 및 고도·속도 입력 유효성 검사
+    ///   1) 이중화 온도·좌우 기울기·앞뒤 기울기 센서 읽기 & 자동 페일오버
+    ///   2) 능동 냉각 열차폐막 밸브 계산(누설 시 잔량 30% 미만 절약 모드) & 과열 감시
+    ///   3) 8기 원형 추력기 2축 차동 추력 및 엔진 아웃 보상 계산 (지상 단계는 0% 강제)
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_control_2axis(
+        &mut self,
+        altitude_m: f64,
+        velocity_mps: f64,
+        true_temp_c: f64,
+        true_pitch_deg: f64,
+        true_pitch_rate_deg_s: f64,
+        true_roll_deg: f64,
+        true_roll_rate_deg_s: f64,
         base_throttle_pct: f64,
     ) -> Result<StepTelemetry, String> {
         // 0단계: 비상안전모드 래치 상태에서는 어떤 정상 값이 들어와도 재점화를 거부합니다.
@@ -147,8 +177,21 @@ impl StokeFlightComputer {
             }
         };
 
-        // 2단계: 이중화 기울기 센서 검증 및 읽기
-        let tilt_reading = match self.sensors.tilt.read(true_tilt_deg) {
+        // 2단계: 이중화 좌우(롤) 기울기 센서 검증 및 읽기
+        let tilt_reading = match self.sensors.tilt.read(true_roll_deg) {
+            Ok(reading) => {
+                if let Some(msg) = reading.failover_notice.clone() {
+                    notices.push(msg);
+                }
+                reading
+            }
+            Err(err) => {
+                return Err(self.trigger_emergency(format!("비상안전모드 진입: {}", err)));
+            }
+        };
+
+        // 2-1단계: 이중화 앞뒤(피치) 기울기 센서 검증 및 읽기
+        let pitch_reading = match self.sensors.pitch_tilt.read(true_pitch_deg) {
             Ok(reading) => {
                 if let Some(msg) = reading.failover_notice.clone() {
                     notices.push(msg);
@@ -179,10 +222,12 @@ impl StokeFlightComputer {
             | FlightState::EmergencySafeMode => base_throttle_pct,
         };
 
-        let thrusters = match self.thruster_ring.compute_differential_throttling(
+        let thrusters = match self.thruster_ring.compute_differential_throttling_2axis(
             effective_throttle_pct,
+            pitch_reading.value,
+            true_pitch_rate_deg_s,
             tilt_reading.value,
-            true_tilt_rate_deg_s,
+            true_roll_rate_deg_s,
         ) {
             Ok(cmd) => cmd,
             Err(err) => {
@@ -198,6 +243,8 @@ impl StokeFlightComputer {
             velocity_mps,
             shield_temp_c: temp_reading.value,
             temp_channel: temp_reading.active_channel,
+            tilt_channel: tilt_reading.active_channel,
+            pitch_channel: pitch_reading.active_channel,
             tilt_deg: tilt_reading.value,
             thermal,
             thrusters,
@@ -542,9 +589,70 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
 }
 
 fn main() {
-    let summary = run_reentry_landing_simulation(true);
-    if summary.final_state != FlightState::Landed {
-        std::process::exit(1);
+    let mode = std::env::args().nth(1);
+    let showcase_cfg = physics_sim::MissionConfig::showcase_nominal();
+
+    let (stoke_summary, stoke_steps, stress_summary, soosim_summary, soosim_steps, exit_code) =
+        match mode.as_deref() {
+            Some("--stress-test") => {
+                let stress = physics_sim::run_monte_carlo_stress_test(1_000, true);
+                let (st_sum, st_steps) = physics_sim::run_physics_mission(&showcase_cfg, false);
+                let (so_sum, so_steps) = soosim_v1::run_soosim_simulation(false);
+                (st_sum, st_steps, stress, so_sum, so_steps, 0)
+            }
+            Some("--soosim") => {
+                let (so_sum, so_steps) = soosim_v1::run_soosim_simulation(true);
+                let (st_sum, st_steps) = physics_sim::run_physics_mission(&showcase_cfg, false);
+                let stress = physics_sim::run_monte_carlo_stress_test(1_000, false);
+                (st_sum, st_steps, stress, so_sum, so_steps, 0)
+            }
+            Some("--legacy") => {
+                let legacy = run_reentry_landing_simulation(true);
+                let code = if legacy.final_state == FlightState::Landed { 0 } else { 1 };
+                std::process::exit(code);
+            }
+            Some(unknown) => {
+                println!(
+                    "사용법: cargo run [-- --stress-test | --soosim | --legacy]\n알 수 없는 옵션: {}",
+                    unknown
+                );
+                std::process::exit(2);
+            }
+            None => {
+                let (st_sum, st_steps) = physics_sim::run_physics_mission(&showcase_cfg, true);
+                let stress = physics_sim::run_monte_carlo_stress_test(1_000, false);
+                let (so_sum, so_steps) = soosim_v1::run_soosim_simulation(false);
+                let code = if st_sum.final_state == FlightState::Landed && !st_sum.crashed {
+                    0
+                } else {
+                    1
+                };
+                (st_sum, st_steps, stress, so_sum, so_steps, code)
+            }
+        };
+
+    match replay_export::write_replay_files(
+        &stoke_summary,
+        &stoke_steps,
+        &stress_summary,
+        &soosim_summary,
+        &soosim_steps,
+    ) {
+        Ok((json_path, js_path)) => {
+            println!(
+                "\n[리플레이 데이터 저장 완료] {}, {}",
+                json_path.display(),
+                js_path.display()
+            );
+        }
+        Err(err) => {
+            eprintln!("\n[리플레이 데이터 저장 오류] {}", err);
+            std::process::exit(1);
+        }
+    }
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }
 
@@ -843,5 +951,58 @@ mod tests {
         assert!(summary.landing_tilt_deg.abs() <= 1.0);
         assert!(summary.coolant_remaining_pct > 40.0);
         assert!(summary.abort_reason.is_none());
+    }
+
+    /// [테스트 11] 대각선 돌풍(앞뒤+좌우) 2축 차동 추력 복원 및 엔진 아웃 이웃 강조 검증
+    #[test]
+    fn test_2axis_diagonal_gust_differential_throttling() -> Result<(), String> {
+        let mut ring = ThrusterRingController::new();
+        ring.inject_failure(3)
+            .map_err(|e| format!("3번 추력기 고장 주입 실패: {}", e))?;
+
+        let cmd = ring
+            .compute_differential_throttling_2axis(45.0, -10.0, -2.0, 12.0, 3.0)
+            .map_err(|e| format!("2축 차동 추력 계산 실패: {}", e))?;
+        assert!(cmd.engine_out_active);
+        assert!(cmd.net_pitch_torque > 20.0);
+        assert!(cmd.net_y_torque < -20.0);
+        assert_eq!(cmd.throttles_pct.get(2), Some(&0.0));
+        assert!(cmd.compensating.iter().any(|c| *c));
+        Ok(())
+    }
+
+    /// [테스트 12] 냉각제 누설 후 잔량 30% 미만 진입 시 절약 방어 모드 활성화 검증
+    #[test]
+    fn test_coolant_leak_triggers_conservation_mode() -> Result<(), String> {
+        let mut shield = ThermalShieldController::new();
+        shield.inject_coolant_leak(3.0);
+        shield.set_coolant_remaining_pct(29.0);
+
+        let out = shield
+            .update(980.0, true)
+            .map_err(|e| format!("절약 모드 계산 실패: {}", e))?;
+        assert!(out.conservation_active);
+        assert_eq!(out.mode, thermal_shield::ThermalMode::ConservationMode);
+        assert!(out.valve_open_pct < 100.0 && out.valve_open_pct > 30.0);
+        assert!(out.leak_loss_pct > 0.0);
+        Ok(())
+    }
+
+    /// [테스트 13] 실제 2축 물리 시뮬레이션 + 경량 몬테카를로(50회) 정상 동작 확인
+    #[test]
+    fn test_physics_showcase_and_stress_sanity() {
+        let (summary, steps) =
+            physics_sim::run_physics_mission(&physics_sim::MissionConfig::showcase_nominal(), false);
+        assert!(!steps.is_empty());
+        assert!(summary.temp_failover_count >= 1);
+        assert!(summary.roll_failover_count >= 1);
+        assert!(summary.max_shield_temp_c <= SAFE_TEMP_LIMIT_C);
+        assert_eq!(summary.final_state, FlightState::Landed);
+        assert!(summary.conservation_triggered);
+
+        let stress = physics_sim::run_monte_carlo_stress_test(50, false);
+        assert_eq!(stress.total_runs, 50);
+        assert_eq!(stress.landed_count + stress.emergency_safe_mode_count, 50);
+        assert!(stress.crash_count <= stress.emergency_safe_mode_count);
     }
 }

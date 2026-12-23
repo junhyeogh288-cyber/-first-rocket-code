@@ -1,14 +1,13 @@
 //! ============================================================================
-//! thruster_ring.rs — 8개 원형 추력기 '차동 추력(Differential Throttling)' 제어기
+//! thruster_ring.rs — 8개 원형 추력기 2축 '차동 추력(Differential Throttling)' 제어기
 //! ============================================================================
 //!
 //! 스토크 스페이스의 2단 재사용 로켓은 거대한 엔진 노즐을 좌우로 꺾는 대신,
 //! 열차폐막 둘레에 원형으로 배치된 소형 추력기들의 출력(0% ~ 100%)을
-//! 개별적으로 조절(차동 추력)해서 로켓의 자세를 수직(0도)으로 유지합니다.
+//! 개별적으로 조절(차동 추력)해서 앞뒤(피치)와 좌우(롤) 2축 자세를 수직(0도)으로 유지합니다.
 //!
-//! 또한 8개 중 1개 추력기가 고장 나더라도 나머지 7개의 출력을 수학적으로
-//! 재분배해 총 추력과 자세 균형(좌우/앞뒤 회전력)을 유지하는
-//! '엔진 아웃(Engine-Out) 보상' 기능을 제공합니다.
+//! 또한 8개 중 1~2개 추력기가 고장 나더라도 나머지 추력기의 출력을 수학적으로
+//! 재분배해 총 추력과 2축 자세 균형을 유지하는 '엔진 아웃(Engine-Out) 보상' 기능을 제공합니다.
 
 use std::fmt;
 
@@ -77,11 +76,13 @@ impl fmt::Display for ThrusterError {
 pub struct ThrusterCommand {
     /// 각 추력기(1번=인덱스0 ~ 8번=인덱스7)의 출력 명령 (0% ~ 100%)
     pub throttles_pct: [f64; THRUSTER_COUNT],
+    /// 엔진 아웃 보상을 위해 주변 출력이 강화된 추력기 표시 (웹 시각화용)
+    pub compensating: [bool; THRUSTER_COUNT],
     /// 8기 기준 평균 추력 (%)
     pub average_thrust_pct: f64,
-    /// 좌우 기울기 복원 회전력 (양수: 오른쪽 추력 우세 → 오른쪽 기울기 복원)
+    /// 좌우 기울기(롤) 복원 회전력 (양수: 오른쪽 추력 우세 → 오른쪽 기울기 복원)
     pub net_pitch_torque: f64,
-    /// 직교 축(앞뒤) 불필요한 회전력 (엔진 아웃 상태에서도 0에 가깝게 억제)
+    /// 앞뒤 기울기(피치) 복원 회전력 (양수: 앞쪽 추력 우세 → 앞쪽 기울기 복원)
     pub net_y_torque: f64,
     /// 1기 이상 고장으로 엔진 아웃 보상이 가동 중인지 여부
     pub engine_out_active: bool,
@@ -89,13 +90,13 @@ pub struct ThrusterCommand {
     pub healthy_count: usize,
 }
 
-/// 8개 원형 추력기 차동 추력 제어기
+/// 8개 원형 추력기 2축 차동 추력 제어기
 #[derive(Debug, Clone)]
 pub struct ThrusterRingController {
     health: [ThrusterHealth; THRUSTER_COUNT],
     /// 각 추력기의 좌우 위치 팔 길이 (양수: 오른쪽, 음수: 왼쪽)
     arm_x: [f64; THRUSTER_COUNT],
-    /// 각 추력기의 앞뒤 위치 팔 길이 (양수: 위/앞쪽, 음수: 아래/뒤쪽)
+    /// 각 추력기의 앞뒤 위치 팔 길이 (양수: 앞쪽, 음수: 뒤쪽)
     arm_y: [f64; THRUSTER_COUNT],
     /// 기울기 오차에 비례해 회전력을 만드는 비례 제어 이득
     kp: f64,
@@ -172,6 +173,28 @@ impl ThrusterRingController {
         )
     }
 
+    /// 고장 격리된 추력기 번호 목록(1번~8번)을 반환합니다.
+    pub fn failed_numbers(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for n in 1..=THRUSTER_COUNT {
+            if self.is_failed(n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// 각 추력기의 고장 여부 마스크를 반환합니다.
+    pub fn failed_mask(&self) -> [bool; THRUSTER_COUNT] {
+        let mut mask = [false; THRUSTER_COUNT];
+        for i in 0..THRUSTER_COUNT {
+            if let Some(slot) = mask.get_mut(i) {
+                *slot = self.is_failed(i + 1);
+            }
+        }
+        mask
+    }
+
     /// 비상 안전 차단이 래치되어 있는지 확인합니다.
     pub fn is_cutoff_latched(&self) -> bool {
         self.safe_cutoff_latched
@@ -188,11 +211,18 @@ impl ThrusterRingController {
         &self.arm_x
     }
 
+    /// 각 추력기의 앞뒤 팔 길이 배열을 읽기 전용으로 반환합니다.
+    #[allow(dead_code)]
+    pub fn arm_y(&self) -> &[f64; THRUSTER_COUNT] {
+        &self.arm_y
+    }
+
     /// 모든 추력기를 0%로 정지시키는 안전 명령을 만듭니다.
     pub fn shutdown_all(&self) -> ThrusterCommand {
         let healthy_count = self.healthy_count();
         ThrusterCommand {
             throttles_pct: [0.0; THRUSTER_COUNT],
+            compensating: [false; THRUSTER_COUNT],
             average_thrust_pct: 0.0,
             net_pitch_torque: 0.0,
             net_y_torque: 0.0,
@@ -201,16 +231,31 @@ impl ThrusterRingController {
         }
     }
 
-    /// 현재 기울기(도)와 기울기 변화 속도(도/초)를 바탕으로
-    /// 8기 추력기의 개별 출력(0% ~ 100%)을 계산합니다.
-    ///
-    /// - 비상 안전 차단이 래치된 경우 즉시 `Err(SafeCutoffLatched)`를 반환합니다.
-    /// - `base_throttle_pct == 0.0`일 때는 기울기가 남아 있어도 절대 오점화하지 않습니다.
+    /// 기존 1축 호환용 차동 추력 제어 함수 (앞뒤 기울기 0도 기준 2축 제어로 위임)
     pub fn compute_differential_throttling(
         &self,
         base_throttle_pct: f64,
         tilt_deg: f64,
         tilt_rate_deg_s: f64,
+    ) -> Result<ThrusterCommand, ThrusterError> {
+        self.compute_differential_throttling_2axis(
+            base_throttle_pct,
+            0.0,
+            0.0,
+            tilt_deg,
+            tilt_rate_deg_s,
+        )
+    }
+
+    /// 앞뒤 기울기(피치)와 좌우 기울기(롤) 2축을 동시에 복원하는 8기 차동 추력 계산기.
+    /// 대각선 돌풍이 불거나 1~2기 추력기가 고장 나도 3x3 대칭 연립방정식으로 최적 배분합니다.
+    pub fn compute_differential_throttling_2axis(
+        &self,
+        base_throttle_pct: f64,
+        pitch_deg: f64,
+        pitch_rate_deg_s: f64,
+        roll_deg: f64,
+        roll_rate_deg_s: f64,
     ) -> Result<ThrusterCommand, ThrusterError> {
         if self.safe_cutoff_latched {
             return Err(ThrusterError::SafeCutoffLatched);
@@ -220,7 +265,11 @@ impl ThrusterRingController {
                 detail: "기본 출력은 0% ~ 100% 사이여야 합니다.",
             });
         }
-        if !tilt_deg.is_finite() || !tilt_rate_deg_s.is_finite() {
+        if !pitch_deg.is_finite()
+            || !pitch_rate_deg_s.is_finite()
+            || !roll_deg.is_finite()
+            || !roll_rate_deg_s.is_finite()
+        {
             return Err(ThrusterError::InvalidInput {
                 detail: "기울기 또는 변화 속도가 유효한 숫자가 아닙니다.",
             });
@@ -239,10 +288,11 @@ impl ThrusterRingController {
             });
         }
 
-        // 목표: 1) 총 추력 합 유지  2) 기울어진 쪽 추력을 높이는 복원 회전력  3) 앞뒤 회전력 0
+        // 목표: 1) 총 추력 합 유지  2) 좌우(롤) 복원 회전력  3) 앞뒤(피치) 복원 회전력
         let target_thrust_sum = (THRUSTER_COUNT as f64) * base_throttle_pct;
-        let target_pitch_torque = (self.kp * tilt_deg + self.kd * tilt_rate_deg_s).clamp(-140.0, 140.0);
-        let target_y_torque = 0.0;
+        let target_x_torque = (self.kp * roll_deg + self.kd * roll_rate_deg_s).clamp(-140.0, 140.0);
+        let target_y_torque =
+            (self.kp * pitch_deg + self.kd * pitch_rate_deg_s).clamp(-140.0, 140.0);
 
         // 정상 작동 추력기만으로 3x3 대칭 그람(Gram) 행렬 구성
         let mut g00 = 0.0;
@@ -279,13 +329,15 @@ impl ThrusterRingController {
                 [g01, g11, g12],
                 [g02, g12, g22],
             ],
-            [target_thrust_sum, target_pitch_torque, target_y_torque],
+            [target_thrust_sum, target_x_torque, target_y_torque],
         )?;
 
         let mut throttles_pct = [0.0; THRUSTER_COUNT];
+        let mut compensating = [false; THRUSTER_COUNT];
         let mut sum_thrust = 0.0;
         let mut net_pitch_torque = 0.0;
         let mut net_y_torque = 0.0;
+        let engine_out_active = healthy_count < THRUSTER_COUNT;
 
         for i in 0..THRUSTER_COUNT {
             let is_ok = matches!(self.health.get(i), Some(ThrusterHealth::Operational));
@@ -304,6 +356,18 @@ impl ThrusterRingController {
             if let Some(slot) = throttles_pct.get_mut(i) {
                 *slot = cmd;
             }
+
+            if engine_out_active {
+                let left_neighbor_failed = self.is_failed(((i + THRUSTER_COUNT - 1) % THRUSTER_COUNT) + 1);
+                let right_neighbor_failed = self.is_failed(((i + 1) % THRUSTER_COUNT) + 1);
+                let boosted = cmd > base_throttle_pct + 8.0;
+                if left_neighbor_failed || right_neighbor_failed || boosted {
+                    if let Some(flag) = compensating.get_mut(i) {
+                        *flag = true;
+                    }
+                }
+            }
+
             sum_thrust += cmd;
             net_pitch_torque += cmd * x;
             net_y_torque += cmd * y;
@@ -311,10 +375,11 @@ impl ThrusterRingController {
 
         Ok(ThrusterCommand {
             throttles_pct,
+            compensating,
             average_thrust_pct: sum_thrust / (THRUSTER_COUNT as f64),
             net_pitch_torque,
             net_y_torque,
-            engine_out_active: healthy_count < THRUSTER_COUNT,
+            engine_out_active,
             healthy_count,
         })
     }

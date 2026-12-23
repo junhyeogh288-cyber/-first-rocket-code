@@ -1260,3 +1260,878 @@
 
   requestAnimationFrame(mainLoop);
 })();
+
+/**
+ * ============================================================================
+ * 통합 관제실 3개 탭 전환 & 스토크(8추력기) / 수심(SOOSIM-V1) 리플레이 렌더러
+ * ============================================================================
+ * Rust 비행 소프트웨어(stoke_rust_fsw)가 생성한 stoke_replay_data.js를
+ * 전역 변수(window.STOKE_REPLAY_DATA)로 직접 읽어오므로,
+ * 내 컴퓨터에서 index.html을 바로 더블클릭(file://)해도 CORS 오류 없이 동작합니다.
+ */
+(function () {
+  'use strict';
+
+  const tabButtons = Array.from(document.querySelectorAll('.global-tab-btn'));
+  const views = {
+    obc: document.getElementById('view-obc'),
+    stoke: document.getElementById('view-stoke'),
+    soosim: document.getElementById('view-soosim')
+  };
+
+  if (tabButtons.length === 0 || !views.stoke || !views.soosim) {
+    return;
+  }
+
+  let activeTab = 'obc';
+  const replayData = window.STOKE_REPLAY_DATA || null;
+
+  // 공통 캔버스 HiDPI 리사이즈 도우미
+  function fitCanvas(wrapEl, canvasEl, minW, minH) {
+    if (!wrapEl || !canvasEl) return { ctx: null, w: 0, h: 0 };
+    const rect = wrapEl.getBoundingClientRect();
+    const w = Math.max(minW, Math.floor(rect.width));
+    const h = Math.max(minH, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (canvasEl.width !== Math.floor(w * dpr) || canvasEl.height !== Math.floor(h * dpr)) {
+      canvasEl.width = Math.floor(w * dpr);
+      canvasEl.height = Math.floor(h * dpr);
+    }
+    const ctx = canvasEl.getContext('2d');
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    return { ctx, w, h };
+  }
+
+  function setChannelPill(el, labelText, prefix) {
+    if (!el) return;
+    const text = labelText || '주 센서';
+    el.textContent = prefix ? `${prefix}: ${text}` : text;
+    el.classList.toggle('is-backup', text.includes('예비'));
+  }
+
+  function stateBadgeClass(stateLabel) {
+    const s = stateLabel || '';
+    if (s.includes('비상') || s.includes('차단')) return 'status-badge badge-danger';
+    if (s.includes('감속') || s.includes('절약')) return 'status-badge badge-warn';
+    if (s.includes('완료') || s.includes('정상 추진')) return 'status-badge badge-ok';
+    if (s.includes('착륙연소') || s.includes('점화')) return 'status-badge badge-warn';
+    return 'status-badge badge-idle';
+  }
+
+  function buildEventLog(container, countEl, steps, upToIndex, emptyMessage) {
+    if (!container) return;
+    const rows = [];
+    for (let i = 0; i <= upToIndex && i < steps.length; i++) {
+      const st = steps[i];
+      if (!st || !Array.isArray(st.events)) continue;
+      for (const msg of st.events) {
+        rows.push({
+          step: st.step,
+          timeSec: st.timeSec,
+          msg,
+          level:
+            msg.includes('비상') || msg.includes('차단') || msg.includes('고장 격리') || msg.includes('퀜치')
+              ? 'log-error'
+              : msg.includes('절약') || msg.includes('감속') || msg.includes('자동 전환') || msg.includes('돌풍') || msg.includes('누설')
+                ? 'log-warn'
+                : msg.includes('완료') || msg.includes('복귀')
+                  ? 'log-ok'
+                  : 'log-info'
+        });
+      }
+    }
+    if (countEl) countEl.textContent = `${rows.length} 건`;
+    container.innerHTML = '';
+    if (rows.length === 0) {
+      const div = document.createElement('div');
+      div.className = 'log-entry log-info';
+      div.textContent = emptyMessage;
+      container.appendChild(div);
+      return;
+    }
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      const div = document.createElement('div');
+      div.className = `log-entry ${r.level}`;
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'log-time mono';
+      timeSpan.textContent = `[${String(r.step).padStart(2, '0')}단계 · ${r.timeSec.toFixed(1)}초] `;
+      div.appendChild(timeSpan);
+      div.appendChild(document.createTextNode(r.msg));
+      container.appendChild(div);
+    }
+  }
+
+  // ==========================================================================
+  // [탭 2] 스토크 재진입 & 8추력기 리플레이 컨트롤러
+  // ==========================================================================
+  const stokeDom = {
+    missing: document.getElementById('stoke-missing-banner'),
+    stateBadge: document.getElementById('stoke-state-badge'),
+    consBadge: document.getElementById('stoke-conservation-badge'),
+    btnPlay: document.getElementById('stoke-btn-play'),
+    btnRestart: document.getElementById('stoke-btn-restart'),
+    speed: document.getElementById('stoke-speed-select'),
+    slider: document.getElementById('stoke-step-slider'),
+    stepLabel: document.getElementById('stoke-step-label'),
+    alt: document.getElementById('stoke-alt'),
+    vel: document.getElementById('stoke-vel'),
+    fuel: document.getElementById('stoke-fuel'),
+    temp: document.getElementById('stoke-temp'),
+    avgThrust: document.getElementById('stoke-avg-thrust'),
+    healthyPill: document.getElementById('stoke-healthy-pill'),
+    ringWrap: document.getElementById('stoke-ring-wrap'),
+    ringCanvas: document.getElementById('stoke-ring-canvas'),
+    horizonWrap: document.getElementById('stoke-horizon-wrap'),
+    horizonCanvas: document.getElementById('stoke-horizon-canvas'),
+    chTemp: document.getElementById('stoke-ch-temp'),
+    chRoll: document.getElementById('stoke-ch-roll'),
+    chPitch: document.getElementById('stoke-ch-pitch'),
+    pitchVal: document.getElementById('stoke-pitch-val'),
+    rollVal: document.getElementById('stoke-roll-val'),
+    shieldLabel: document.getElementById('stoke-shield-temp-label'),
+    shieldBar: document.getElementById('stoke-shield-bar'),
+    valveVal: document.getElementById('stoke-valve-val'),
+    valveBar: document.getElementById('stoke-valve-bar'),
+    coolantVal: document.getElementById('stoke-coolant-val'),
+    coolantBar: document.getElementById('stoke-coolant-bar'),
+    stressTotal: document.getElementById('stoke-stress-total'),
+    stressRate: document.getElementById('stoke-stress-rate'),
+    stressCounts: document.getElementById('stoke-stress-counts'),
+    stressBar0: document.getElementById('stress-bar-0'),
+    stressVal0: document.getElementById('stress-val-0'),
+    stressBar1: document.getElementById('stress-bar-1'),
+    stressVal1: document.getElementById('stress-val-1'),
+    stressBar2: document.getElementById('stress-bar-2'),
+    stressVal2: document.getElementById('stress-val-2'),
+    stressBarAdj: document.getElementById('stress-bar-adj'),
+    stressValAdj: document.getElementById('stress-val-adj'),
+    stressWorst: document.getElementById('stoke-stress-worst'),
+    eventLog: document.getElementById('stoke-event-log'),
+    eventCount: document.getElementById('stoke-event-count')
+  };
+
+  const stokeSteps = replayData?.stokeMission?.steps || [];
+  const stressData = replayData?.stressTest || null;
+  let stokeIndex = 0;
+  let stokePlaying = false;
+  let stokeTimer = null;
+
+  function renderStressCard() {
+    if (!stressData) return;
+    stokeDom.stressTotal.textContent = `${stressData.totalRuns.toLocaleString('ko-KR')} 회`;
+    stokeDom.stressRate.textContent = `${stressData.successRatePct.toFixed(1)}%`;
+    stokeDom.stressCounts.textContent =
+      `착륙 ${stressData.landedCount}회 · 비상정지 ${stressData.emergencySafeModeCount}회 (추락 ${stressData.crashCount}회)`;
+
+    const pairs = [
+      [stokeDom.stressBar0, stokeDom.stressVal0, stressData.zeroFailRatePct],
+      [stokeDom.stressBar1, stokeDom.stressVal1, stressData.oneFailRatePct],
+      [stokeDom.stressBar2, stokeDom.stressVal2, stressData.twoFailRatePct],
+      [stokeDom.stressBarAdj, stokeDom.stressValAdj, stressData.adjacentTwoFailRatePct]
+    ];
+    for (const [bar, valEl, pct] of pairs) {
+      if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      if (valEl) valEl.textContent = `${pct.toFixed(1)}%`;
+    }
+    stokeDom.stressWorst.textContent =
+      `⚠️ 최악의 고장 조합: ${stressData.worstFailureCombo} (${stressData.worstComboFailures}/${stressData.worstComboTotal}회 실패)`;
+  }
+
+  function drawStokeRing(step) {
+    const { ctx, w, h } = fitCanvas(stokeDom.ringWrap, stokeDom.ringCanvas, 260, 260);
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2;
+    const ringR = Math.min(w, h) * 0.34;
+    const nodeR = Math.max(20, Math.min(w, h) * 0.088);
+
+    // 열차폐막 외곽 원판 (온도에 따라 은은하게 발광)
+    const heatRatio = Math.max(0, Math.min(1, (step.shieldTempC - 250) / 950));
+    const discGrad = ctx.createRadialGradient(cx, cy, ringR * 0.1, cx, cy, ringR * 1.24);
+    discGrad.addColorStop(0, `rgba(${Math.round(45 + 170 * heatRatio)}, ${Math.round(80 + 40 * heatRatio)}, ${Math.round(130 - 90 * heatRatio)}, 0.35)`);
+    discGrad.addColorStop(0.85, 'rgba(15, 29, 54, 0.72)');
+    discGrad.addColorStop(1, 'rgba(10, 19, 36, 0.1)');
+    ctx.fillStyle = discGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR * 1.24, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 기준 원 & 십자 안내선
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - ringR * 1.28, cy);
+    ctx.lineTo(cx + ringR * 1.28, cy);
+    ctx.moveTo(cx, cy - ringR * 1.28);
+    ctx.lineTo(cx, cy + ringR * 1.28);
+    ctx.stroke();
+
+    // 방향 표기 (앞/뒤/좌/우)
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+    ctx.font = '600 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('앞 (+피치)', cx, cy - ringR * 1.32);
+    ctx.fillText('뒤 (-피치)', cx, cy + ringR * 1.32);
+    ctx.textAlign = 'left';
+    ctx.fillText('우 (+롤)', cx + ringR * 1.07, cy - 12);
+    ctx.textAlign = 'right';
+    ctx.fillText('좌 (-롤)', cx - ringR * 1.07, cy - 12);
+
+    // 중앙 요약 텍스트
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '700 13px sans-serif';
+    ctx.fillText(`평균 추력 ${step.averageThrustPct.toFixed(1)}%`, cx, cy - 8);
+    ctx.fillStyle = step.failedMask.some(Boolean) ? '#fbbf24' : '#38bdf8';
+    ctx.font = '600 11px sans-serif';
+    const healthy = step.failedMask.filter((f) => !f).length;
+    ctx.fillText(healthy < 8 ? `엔진 아웃 (${healthy}/8기)` : '8기 정상 균형', cx, cy + 12);
+
+    // thruster_ring.rs 배치 각도: angle_i = (i + 0.5) * 45도 (반시계, x=cos, y=sin)
+    for (let i = 0; i < 8; i++) {
+      const angle = ((i + 0.5) * Math.PI) / 4;
+      const x = cx + ringR * Math.cos(angle);
+      const y = cy - ringR * Math.sin(angle);
+      const pct = step.throttlesPct[i] || 0;
+      const failed = Boolean(step.failedMask[i]);
+      const comp = Boolean(step.compensatingMask[i]) && !failed;
+
+      if (failed) {
+        // 고장 추력기: 빨간색 정지
+        ctx.fillStyle = 'rgba(127, 29, 29, 0.92)';
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // X 표시
+        ctx.strokeStyle = 'rgba(254, 202, 202, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x - nodeR * 0.45, y - nodeR * 0.45);
+        ctx.lineTo(x + nodeR * 0.45, y + nodeR * 0.45);
+        ctx.moveTo(x + nodeR * 0.45, y - nodeR * 0.45);
+        ctx.lineTo(x - nodeR * 0.45, y + nodeR * 0.45);
+        ctx.stroke();
+      } else {
+        // 보상 가동 중인 양옆 추력기: 밝은 주황색 발광
+        if (comp) {
+          ctx.save();
+          ctx.shadowColor = '#fb923c';
+          ctx.shadowBlur = 22;
+          ctx.fillStyle = 'rgba(249, 115, 22, 0.25)';
+          ctx.beginPath();
+          ctx.arc(x, y, nodeR + 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // 어두운 배경 원
+        ctx.fillStyle = '#091224';
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 출력 게이지 원호
+        const arcColor = comp ? '#fb923c' : pct > 70 ? '#34d399' : '#22d3ee';
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR - 2, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (pct > 0.1) {
+          ctx.strokeStyle = arcColor;
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.arc(x, y, nodeR - 2, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * Math.min(100, pct)) / 100);
+          ctx.stroke();
+        }
+
+        // 내부 채움 강조
+        const innerR = nodeR * (0.28 + 0.5 * Math.min(1, pct / 100));
+        ctx.fillStyle = comp
+          ? `rgba(251, 146, 60, ${0.32 + 0.45 * (pct / 100)})`
+          : `rgba(34, 211, 238, ${0.15 + 0.35 * (pct / 100)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, innerR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 번호 & 출력 라벨
+      ctx.textAlign = 'center';
+      ctx.fillStyle = failed ? '#fecaca' : '#f8fafc';
+      ctx.font = '700 12px sans-serif';
+      ctx.fillText(`${i + 1}번`, x, y - 6);
+      ctx.font = '600 11px sans-serif';
+      ctx.fillStyle = failed ? '#fca5a5' : comp ? '#fed7aa' : '#67e8f9';
+      ctx.fillText(failed ? '고장 0%' : `${pct.toFixed(0)}%`, x, y + 10);
+    }
+  }
+
+  function drawStokeHorizon(step) {
+    const { ctx, w, h } = fitCanvas(stokeDom.horizonWrap, stokeDom.horizonCanvas, 260, 180);
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2;
+    const r = Math.min(w, h) * 0.4;
+
+    // 과녁 동심원 (5도 / 10도 / 15도 기준)
+    const rings = [
+      { deg: 15, color: 'rgba(239, 68, 68, 0.45)', label: '15°' },
+      { deg: 10, color: 'rgba(245, 158, 11, 0.42)', label: '10°' },
+      { deg: 5, color: 'rgba(16, 185, 129, 0.45)', label: '5°' }
+    ];
+    for (const rg of rings) {
+      const rr = (rg.deg / 18) * r;
+      ctx.strokeStyle = rg.color;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = rg.color;
+      ctx.font = '600 10px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(rg.label, cx + rr + 3, cy - 3);
+    }
+
+    // 십자선
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 1.15, cy);
+    ctx.lineTo(cx + r * 1.15, cy);
+    ctx.moveTo(cx, cy - r * 1.1);
+    ctx.lineTo(cx, cy + r * 1.1);
+    ctx.stroke();
+
+    // 축 라벨
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '600 10.5px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('앞(+피치)', cx, cy - r * 1.06);
+    ctx.fillText('뒤(-피치)', cx, cy + r * 1.12);
+    ctx.textAlign = 'right';
+    ctx.fillText('좌(-롤)', cx - r * 1.18, cy + 4);
+    ctx.textAlign = 'left';
+    ctx.fillText('우(+롤)', cx + r * 1.18, cy + 4);
+
+    // 현재 2축 자세 점 위치
+    const clampedPitch = Math.max(-18, Math.min(18, step.pitchDeg));
+    const clampedRoll = Math.max(-18, Math.min(18, step.rollDeg));
+    const px = cx + (clampedRoll / 18) * r;
+    const py = cy - (clampedPitch / 18) * r;
+    const totalTilt = Math.hypot(step.pitchDeg, step.rollDeg);
+    const dotColor = totalTilt > 10 ? '#ef4444' : totalTilt > 5 ? '#f59e0b' : '#10b981';
+
+    // 중심에서 현재 자세까지 벡터
+    ctx.strokeStyle = dotColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+
+    ctx.save();
+    ctx.shadowColor = dotColor;
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = dotColor;
+    ctx.beginPath();
+    ctx.arc(px, py, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(px, py, 8, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 11px sans-serif';
+    ctx.fillText(`합성 기울기 ${totalTilt.toFixed(1)} 도`, 10, 18);
+  }
+
+  function renderStokeStep(idx) {
+    if (stokeSteps.length === 0) return;
+    stokeIndex = Math.max(0, Math.min(stokeSteps.length - 1, idx));
+    const step = stokeSteps[stokeIndex];
+    const healthy = step.failedMask.filter((f) => !f).length;
+
+    stokeDom.slider.value = String(stokeIndex);
+    stokeDom.stepLabel.textContent =
+      `${step.step} / ${stokeSteps.length} 단계 · ${step.timeSec.toFixed(1)} 초`;
+    stokeDom.stateBadge.textContent = step.state;
+    stokeDom.stateBadge.className = stateBadgeClass(step.state);
+    stokeDom.consBadge.classList.toggle('hidden', !step.conservationActive);
+
+    stokeDom.alt.textContent = `${Math.round(step.altitudeM).toLocaleString('ko-KR')} 미터`;
+    stokeDom.vel.textContent = `${step.velocityMps.toFixed(0)} 초속 미터`;
+    stokeDom.fuel.textContent = `${step.fuelPct.toFixed(1)} %`;
+    stokeDom.temp.textContent = `${step.shieldTempC.toFixed(1)} 섭씨`;
+    stokeDom.avgThrust.textContent = `${step.averageThrustPct.toFixed(1)} % (${healthy}/8기)`;
+    stokeDom.healthyPill.textContent = `정상 ${healthy} / 8기`;
+
+    setChannelPill(stokeDom.chTemp, step.tempChannel, '온도');
+    setChannelPill(stokeDom.chRoll, step.rollChannel, '좌우');
+    setChannelPill(stokeDom.chPitch, step.pitchChannel, '앞뒤');
+
+    stokeDom.pitchVal.textContent = `${step.pitchDeg >= 0 ? '+' : ''}${step.pitchDeg.toFixed(1)} 도`;
+    stokeDom.rollVal.textContent = `${step.rollDeg >= 0 ? '+' : ''}${step.rollDeg.toFixed(1)} 도`;
+
+    const tempPct = Math.max(0, Math.min(100, (step.shieldTempC / 1300) * 100));
+    stokeDom.shieldLabel.textContent = `${step.shieldTempC.toFixed(1)} 섭씨`;
+    stokeDom.shieldBar.style.width = `${tempPct}%`;
+    stokeDom.shieldBar.style.background =
+      step.shieldTempC > 1050
+        ? 'linear-gradient(90deg, #f59e0b, #ef4444)'
+        : step.shieldTempC > 750
+          ? 'linear-gradient(90deg, #22d3ee, #f59e0b)'
+          : 'linear-gradient(90deg, #0ea5e9, #38bdf8)';
+
+    stokeDom.valveVal.textContent = `${step.valveOpenPct.toFixed(1)} %`;
+    stokeDom.valveBar.style.width = `${Math.max(0, Math.min(100, step.valveOpenPct))}%`;
+
+    stokeDom.coolantVal.textContent = `${step.coolantRemainingPct.toFixed(1)} %`;
+    stokeDom.coolantBar.style.width = `${Math.max(0, Math.min(100, step.coolantRemainingPct))}%`;
+    stokeDom.coolantBar.className =
+      step.coolantRemainingPct < 30 ? 'meter-fill fill-amber' : 'meter-fill fill-green';
+
+    drawStokeRing(step);
+    drawStokeHorizon(step);
+    buildEventLog(
+      stokeDom.eventLog,
+      stokeDom.eventCount,
+      stokeSteps,
+      stokeIndex,
+      '특이 고장 없이 정상 재진입 비행 중입니다.'
+    );
+  }
+
+  function stopStokePlay() {
+    stokePlaying = false;
+    if (stokeTimer) {
+      clearInterval(stokeTimer);
+      stokeTimer = null;
+    }
+    stokeDom.btnPlay.textContent = '▶ 재생';
+  }
+
+  function startStokePlay() {
+    if (stokeSteps.length === 0) return;
+    stopStokePlay();
+    if (stokeIndex >= stokeSteps.length - 1) stokeIndex = 0;
+    stokePlaying = true;
+    stokeDom.btnPlay.textContent = '⏸ 일시정지';
+    const speed = parseFloat(stokeDom.speed.value) || 1;
+    stokeTimer = setInterval(() => {
+      if (stokeIndex >= stokeSteps.length - 1) {
+        stopStokePlay();
+        return;
+      }
+      renderStokeStep(stokeIndex + 1);
+    }, Math.max(120, Math.round(700 / speed)));
+  }
+
+  // ==========================================================================
+  // [탭 3] 수심(SOOSIM-V1) 엔진 감시·보호 컨트롤러
+  // ==========================================================================
+  const soosimDom = {
+    missing: document.getElementById('soosim-missing-banner'),
+    stateBadge: document.getElementById('soosim-state-badge'),
+    latchBadge: document.getElementById('soosim-latch-badge'),
+    btnPlay: document.getElementById('soosim-btn-play'),
+    btnRestart: document.getElementById('soosim-btn-restart'),
+    speed: document.getElementById('soosim-speed-select'),
+    slider: document.getElementById('soosim-step-slider'),
+    stepLabel: document.getElementById('soosim-step-label'),
+    cardTemp: document.getElementById('soosim-card-temp'),
+    cardFlow: document.getElementById('soosim-card-flow'),
+    cardCurr: document.getElementById('soosim-card-curr'),
+    cardMag: document.getElementById('soosim-card-mag'),
+    chTemp: document.getElementById('soosim-ch-temp'),
+    chFlow: document.getElementById('soosim-ch-flow'),
+    chCurr: document.getElementById('soosim-ch-curr'),
+    chMag: document.getElementById('soosim-ch-mag'),
+    tempVal: document.getElementById('soosim-temp-val'),
+    tempBar: document.getElementById('soosim-temp-bar'),
+    flowVal: document.getElementById('soosim-flow-val'),
+    flowBar: document.getElementById('soosim-flow-bar'),
+    currVal: document.getElementById('soosim-curr-val'),
+    currBar: document.getElementById('soosim-curr-bar'),
+    magVal: document.getElementById('soosim-mag-val'),
+    magBar: document.getElementById('soosim-mag-bar'),
+    canvasWrap: document.getElementById('soosim-canvas-wrap'),
+    canvas: document.getElementById('soosim-canvas'),
+    canvasStatus: document.getElementById('soosim-canvas-status'),
+    powerVal: document.getElementById('soosim-power-val'),
+    powerText: document.getElementById('soosim-power-text'),
+    powerBar: document.getElementById('soosim-power-bar'),
+    sumDerated: document.getElementById('soosim-sum-derated'),
+    sumFailover: document.getElementById('soosim-sum-failover'),
+    sumMaxTemp: document.getElementById('soosim-sum-maxtemp'),
+    sumMinMag: document.getElementById('soosim-sum-minmag'),
+    cutoffBox: document.getElementById('soosim-cutoff-box'),
+    eventLog: document.getElementById('soosim-event-log'),
+    eventCount: document.getElementById('soosim-event-count')
+  };
+
+  const soosimSteps = replayData?.soosimMission?.steps || [];
+  const soosimSummary = replayData?.soosimMission?.summary || null;
+  let soosimIndex = 0;
+  let soosimPlaying = false;
+  let soosimTimer = null;
+  let soosimAnimPhase = 0;
+
+  function renderSoosimSummary() {
+    if (!soosimSummary) return;
+    soosimDom.sumDerated.textContent = `${soosimSummary.deratedSteps} 단계`;
+    soosimDom.sumFailover.textContent = `${soosimSummary.sensorFailovers} 회`;
+    soosimDom.sumMaxTemp.textContent = `${soosimSummary.maxBarrelTempC.toFixed(0)} 섭씨`;
+    soosimDom.sumMinMag.textContent = `${soosimSummary.minMagneticTesla.toFixed(2)} 테슬라`;
+  }
+
+  function applyCardSeverity(cardEl, barEl, level) {
+    if (cardEl) {
+      cardEl.classList.toggle('state-warn', level === 'warn');
+      cardEl.classList.toggle('state-danger', level === 'danger');
+    }
+    if (barEl) {
+      barEl.className =
+        level === 'danger'
+          ? 'meter-fill fill-red'
+          : level === 'warn'
+            ? 'meter-fill fill-amber'
+            : 'meter-fill fill-cyan';
+    }
+  }
+
+  function drawSoosimCrossSection(step) {
+    const { ctx, w, h } = fitCanvas(soosimDom.canvasWrap, soosimDom.canvas, 320, 220);
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const cy = h / 2;
+    const leftX = Math.max(46, w * 0.14);
+    const bodyW = Math.min(w * 0.5, 320);
+    const bodyH = Math.min(h * 0.46, 132);
+    const nozzleEndX = Math.min(w - 28, leftX + bodyW + bodyW * 0.48);
+
+    const tempRatio = Math.max(0, Math.min(1, step.barrelTempC / 950));
+    const magRatio = Math.max(0, Math.min(1, step.magneticFieldTesla / 3.4));
+    const flowRatio = Math.max(0, Math.min(1, step.coolingFlowPct / 100));
+    const powerRatio = Math.max(0, Math.min(1, step.powerCommandPct / 100));
+
+    // 자기장 곡선 (상하 초전도 자기 노즐)
+    const magColor =
+      step.magneticFieldTesla < 2.2
+        ? 'rgba(239, 68, 68, 0.55)'
+        : step.magneticFieldTesla < 2.7
+          ? 'rgba(245, 158, 11, 0.65)'
+          : `rgba(56, 189, 248, ${0.25 + 0.5 * magRatio})`;
+    ctx.strokeStyle = magColor;
+    ctx.lineWidth = 1.6;
+    for (let k = 1; k <= 3; k++) {
+      const spread = bodyH * (0.48 + k * 0.17);
+      ctx.beginPath();
+      ctx.moveTo(leftX + bodyW * 0.68, cy - bodyH * 0.45);
+      ctx.quadraticCurveTo(leftX + bodyW + 45, cy - spread, nozzleEndX, cy - spread * 0.72);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(leftX + bodyW * 0.68, cy + bodyH * 0.45);
+      ctx.quadraticCurveTo(leftX + bodyW + 45, cy + spread, nozzleEndX, cy + spread * 0.72);
+      ctx.stroke();
+    }
+
+    // PART-01 양극 연소실 배럴 외벽
+    const barrelColor = `rgb(${Math.round(52 + 185 * tempRatio)}, ${Math.round(70 + 35 * (1 - tempRatio))}, ${Math.round(98 - 55 * tempRatio)})`;
+    ctx.fillStyle = barrelColor;
+    ctx.strokeStyle = tempRatio > 0.84 ? '#ef4444' : tempRatio > 0.75 ? '#f59e0b' : '#64748b';
+    ctx.lineWidth = 2.5;
+    ctx.fillRect(leftX, cy - bodyH / 2, bodyW, bodyH);
+    ctx.strokeRect(leftX, cy - bodyH / 2, bodyW, bodyH);
+
+    // 나선형 물 냉각 유로 코일 (상·하단 파이프)
+    const pipeColor = flowRatio < 0.45 ? '#ef4444' : flowRatio < 0.75 ? '#f59e0b' : '#22d3ee';
+    const coils = 7;
+    for (let c = 0; c < coils; c++) {
+      const cxPipe = leftX + 20 + (c * (bodyW - 40)) / (coils - 1);
+      const pulse = 0.6 + 0.4 * Math.sin(soosimAnimPhase - c * 0.8);
+      ctx.fillStyle = pipeColor;
+      ctx.globalAlpha = 0.35 + 0.55 * flowRatio * pulse;
+      ctx.beginPath();
+      ctx.arc(cxPipe, cy - bodyH / 2 - 8, 6.5, 0, Math.PI * 2);
+      ctx.arc(cxPipe, cy + bodyH / 2 + 8, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 내부 플라즈마 챔버
+    ctx.fillStyle = '#07101f';
+    ctx.fillRect(leftX + 10, cy - bodyH / 2 + 12, bodyW - 20, bodyH - 24);
+
+    // 중앙 음극봉
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(leftX - 8, cy - 8, bodyW * 0.34, 16);
+
+    // 플라즈마 방전 제트 (차단 래치 시 완전히 꺼짐)
+    if (powerRatio > 0.01 && !step.cutoffLatched) {
+      const jetLen = (nozzleEndX - (leftX + bodyW * 0.28)) * (0.4 + 0.6 * powerRatio);
+      const plumeGrad = ctx.createLinearGradient(leftX + bodyW * 0.28, cy, leftX + bodyW * 0.28 + jetLen, cy);
+      plumeGrad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+      plumeGrad.addColorStop(0.32, step.dischargeCurrentAmp > 560 ? 'rgba(251, 146, 60, 0.85)' : 'rgba(56, 189, 248, 0.85)');
+      plumeGrad.addColorStop(1, 'rgba(14, 165, 233, 0.0)');
+      ctx.fillStyle = plumeGrad;
+      ctx.beginPath();
+      ctx.moveTo(leftX + bodyW * 0.28, cy - 10);
+      ctx.lineTo(leftX + bodyW * 0.28 + jetLen, cy - (26 + 18 * powerRatio));
+      ctx.lineTo(leftX + bodyW * 0.28 + jetLen, cy + (26 + 18 * powerRatio));
+      ctx.lineTo(leftX + bodyW * 0.28, cy + 10);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 부품 라벨
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('나선형 물 냉각 유로', leftX + bodyW / 2, cy - bodyH / 2 - 22);
+    ctx.fillText(`PART-01 양극 배럴 (${step.barrelTempC.toFixed(0)} 섭씨)`, leftX + bodyW / 2, cy + bodyH / 2 + 28);
+    ctx.textAlign = 'left';
+    ctx.fillText(`초전도 노즐 (${step.magneticFieldTesla.toFixed(2)} 테슬라)`, leftX + bodyW + 8, cy - bodyH / 2 - 8);
+    ctx.fillText(`중앙 음극`, leftX - 4, cy + 26);
+
+    // 비상 차단 잠금 오버레이
+    if (step.cutoffLatched) {
+      ctx.fillStyle = 'rgba(127, 29, 29, 0.42)';
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(4, 4, w - 8, h - 8);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#fee2e2';
+      ctx.font = '800 18px sans-serif';
+      ctx.fillText('🚨 비상 차단 잠금 활성 (방전·추진 0%)', w / 2, cy + 6);
+    }
+  }
+
+  function renderSoosimStep(idx) {
+    if (soosimSteps.length === 0) return;
+    soosimIndex = Math.max(0, Math.min(soosimSteps.length - 1, idx));
+    const step = soosimSteps[soosimIndex];
+
+    soosimDom.slider.value = String(soosimIndex);
+    soosimDom.stepLabel.textContent =
+      `${step.step} / ${soosimSteps.length} 단계 · ${step.timeSec.toFixed(1)} 초`;
+    soosimDom.stateBadge.textContent = step.state;
+    soosimDom.stateBadge.className = stateBadgeClass(step.state);
+
+    soosimDom.latchBadge.textContent = step.cutoffLatched ? '래치 잠김 (재점화 금지)' : '래치 해제';
+    soosimDom.latchBadge.className = step.cutoffLatched
+      ? 'status-badge badge-danger'
+      : 'status-badge badge-ok';
+
+    // 4종 게이지 갱신
+    soosimDom.tempVal.textContent = `${step.barrelTempC.toFixed(0)} 섭씨`;
+    soosimDom.tempBar.style.width = `${Math.max(0, Math.min(100, (step.barrelTempC / 1000) * 100))}%`;
+    applyCardSeverity(
+      soosimDom.cardTemp,
+      soosimDom.tempBar,
+      step.barrelTempC >= 950 ? 'danger' : step.barrelTempC >= 800 ? 'warn' : 'ok'
+    );
+
+    soosimDom.flowVal.textContent = `${step.coolingFlowPct.toFixed(1)} % (${step.coolingFlowLpm.toFixed(1)} 분당 리터)`;
+    soosimDom.flowBar.style.width = `${Math.max(0, Math.min(100, step.coolingFlowPct))}%`;
+    applyCardSeverity(
+      soosimDom.cardFlow,
+      soosimDom.flowBar,
+      step.coolingFlowPct < 45 ? 'danger' : step.coolingFlowPct < 75 ? 'warn' : 'ok'
+    );
+
+    soosimDom.currVal.textContent = `${step.dischargeCurrentAmp.toFixed(0)} 암페어`;
+    soosimDom.currBar.style.width = `${Math.max(0, Math.min(100, (step.dischargeCurrentAmp / 700) * 100))}%`;
+    applyCardSeverity(
+      soosimDom.cardCurr,
+      soosimDom.currBar,
+      step.dischargeCurrentAmp >= 650 ? 'danger' : step.dischargeCurrentAmp >= 560 ? 'warn' : 'ok'
+    );
+
+    soosimDom.magVal.textContent = `${step.magneticFieldTesla.toFixed(2)} 테슬라`;
+    soosimDom.magBar.style.width = `${Math.max(0, Math.min(100, (step.magneticFieldTesla / 3.8) * 100))}%`;
+    const magDanger = step.magneticFieldTesla < 2.2 || step.magneticFieldTesla > 3.6;
+    const magWarn = !magDanger && (step.magneticFieldTesla < 2.7 || step.magneticFieldTesla > 3.3);
+    applyCardSeverity(soosimDom.cardMag, soosimDom.magBar, magDanger ? 'danger' : magWarn ? 'warn' : 'ok');
+
+    setChannelPill(soosimDom.chTemp, step.tempChannel, '');
+    setChannelPill(soosimDom.chFlow, step.flowChannel, '');
+    setChannelPill(soosimDom.chCurr, step.currentChannel, '');
+    setChannelPill(soosimDom.chMag, step.magnetChannel, '');
+
+    soosimDom.powerVal.textContent = `출력 ${step.powerCommandPct.toFixed(0)}%`;
+    soosimDom.powerText.textContent = `${step.powerCommandPct.toFixed(0)} %`;
+    soosimDom.powerBar.style.width = `${Math.max(0, Math.min(100, step.powerCommandPct))}%`;
+    soosimDom.powerBar.className = step.cutoffLatched
+      ? 'meter-fill fill-red'
+      : step.powerCommandPct < 100
+        ? 'meter-fill fill-amber'
+        : 'meter-fill fill-cyan';
+
+    soosimDom.canvasStatus.textContent = step.cutoffLatched
+      ? '비상 차단 잠금 중'
+      : `${step.state} · 출력 ${step.powerCommandPct.toFixed(0)}%`;
+
+    if (step.cutoffLatched && soosimSummary?.cutoffReason) {
+      soosimDom.cutoffBox.classList.remove('hidden');
+      soosimDom.cutoffBox.textContent = `🚨 차단 원인: ${soosimSummary.cutoffReason}`;
+    } else {
+      soosimDom.cutoffBox.classList.add('hidden');
+    }
+
+    drawSoosimCrossSection(step);
+    buildEventLog(
+      soosimDom.eventLog,
+      soosimDom.eventCount,
+      soosimSteps,
+      soosimIndex,
+      '모든 수심 엔진 센서가 정상 범위 안에서 가동 중입니다.'
+    );
+  }
+
+  function stopSoosimPlay() {
+    soosimPlaying = false;
+    if (soosimTimer) {
+      clearInterval(soosimTimer);
+      soosimTimer = null;
+    }
+    soosimDom.btnPlay.textContent = '▶ 재생';
+  }
+
+  function startSoosimPlay() {
+    if (soosimSteps.length === 0) return;
+    stopSoosimPlay();
+    if (soosimIndex >= soosimSteps.length - 1) soosimIndex = 0;
+    soosimPlaying = true;
+    soosimDom.btnPlay.textContent = '⏸ 일시정지';
+    const speed = parseFloat(soosimDom.speed.value) || 1;
+    soosimTimer = setInterval(() => {
+      if (soosimIndex >= soosimSteps.length - 1) {
+        stopSoosimPlay();
+        return;
+      }
+      renderSoosimStep(soosimIndex + 1);
+    }, Math.max(120, Math.round(750 / speed)));
+  }
+
+  // 데이터 유무 확인 및 초기화
+  if (stokeSteps.length > 0) {
+    stokeDom.slider.max = String(stokeSteps.length - 1);
+    renderStressCard();
+  } else {
+    stokeDom.missing.classList.remove('hidden');
+  }
+
+  if (soosimSteps.length > 0) {
+    soosimDom.slider.max = String(soosimSteps.length - 1);
+    renderSoosimSummary();
+  } else {
+    soosimDom.missing.classList.remove('hidden');
+  }
+
+  // 이벤트 연결: 스토크
+  stokeDom.btnPlay.addEventListener('click', () => (stokePlaying ? stopStokePlay() : startStokePlay()));
+  stokeDom.btnRestart.addEventListener('click', () => {
+    stopStokePlay();
+    renderStokeStep(0);
+  });
+  stokeDom.speed.addEventListener('change', () => {
+    if (stokePlaying) startStokePlay();
+  });
+  stokeDom.slider.addEventListener('input', () => {
+    stopStokePlay();
+    renderStokeStep(parseInt(stokeDom.slider.value, 10) || 0);
+  });
+
+  // 이벤트 연결: 수심 엔진
+  soosimDom.btnPlay.addEventListener('click', () => (soosimPlaying ? stopSoosimPlay() : startSoosimPlay()));
+  soosimDom.btnRestart.addEventListener('click', () => {
+    stopSoosimPlay();
+    renderSoosimStep(0);
+  });
+  soosimDom.speed.addEventListener('change', () => {
+    if (soosimPlaying) startSoosimPlay();
+  });
+  soosimDom.slider.addEventListener('input', () => {
+    stopSoosimPlay();
+    renderSoosimStep(parseInt(soosimDom.slider.value, 10) || 0);
+  });
+
+  // 통합 3개 탭 전환
+  function switchTab(tabId) {
+    activeTab = tabId;
+    for (const btn of tabButtons) {
+      const isSelected = btn.dataset.tab === tabId;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    }
+    for (const [key, panel] of Object.entries(views)) {
+      if (panel) panel.classList.toggle('hidden', key !== tabId);
+    }
+
+    if (tabId !== 'stoke') stopStokePlay();
+    if (tabId !== 'soosim') stopSoosimPlay();
+
+    // 숨겨져 있던 탭이 열리면 캔버스 크기를 즉시 다시 계산해 선명하게 그립니다.
+    requestAnimationFrame(() => {
+      if (tabId === 'obc') {
+        window.dispatchEvent(new Event('resize'));
+      } else if (tabId === 'stoke' && stokeSteps.length > 0) {
+        renderStokeStep(stokeIndex);
+      } else if (tabId === 'soosim' && soosimSteps.length > 0) {
+        renderSoosimStep(soosimIndex);
+      }
+    });
+  }
+
+  for (const btn of tabButtons) {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  }
+
+  window.addEventListener('resize', () => {
+    if (activeTab === 'stoke' && stokeSteps.length > 0) {
+      renderStokeStep(stokeIndex);
+    } else if (activeTab === 'soosim' && soosimSteps.length > 0) {
+      renderSoosimStep(soosimIndex);
+    }
+  });
+
+  // 수심 엔진 탭이 열려 있을 때 냉각수 유로 펄스 애니메이션 유지
+  function soosimPulseLoop() {
+    if (activeTab === 'soosim' && soosimSteps.length > 0) {
+      const st = soosimSteps[soosimIndex];
+      const flowSpeed = st.cutoffLatched ? 0.0 : 0.08 * (st.coolingFlowPct / 100);
+      soosimAnimPhase += flowSpeed;
+      drawSoosimCrossSection(st);
+    }
+    requestAnimationFrame(soosimPulseLoop);
+  }
+  requestAnimationFrame(soosimPulseLoop);
+})();

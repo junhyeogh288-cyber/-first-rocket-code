@@ -293,13 +293,15 @@ impl DualRedundantSensor {
     }
 }
 
-/// 로켓 비행 컴퓨터에 연결된 전체 이중화 센서 묶음 (열차폐막 온도 + 기체 기울기)
+/// 로켓 비행 컴퓨터에 연결된 전체 이중화 센서 묶음 (열차폐막 온도 + 좌우/앞뒤 기울기)
 #[derive(Debug, Clone)]
 pub struct SensorSuite {
     /// 열차폐막 온도 이중화 센서 (허용 범위: 영하 100 ~ 2,500 섭씨, 채널 편차 한계: 120 섭씨)
     pub temperature: DualRedundantSensor,
-    /// 로켓 기울기 이중화 센서 (허용 범위: -85 ~ +85 도, 채널 편차 한계: 12 도)
+    /// 로켓 좌우 기울기(롤) 이중화 센서 (허용 범위: -85 ~ +85 도, 채널 편차 한계: 12 도)
     pub tilt: DualRedundantSensor,
+    /// 로켓 앞뒤 기울기(피치) 이중화 센서 (허용 범위: -85 ~ +85 도, 채널 편차 한계: 12 도)
+    pub pitch_tilt: DualRedundantSensor,
 }
 
 impl Default for SensorSuite {
@@ -321,10 +323,19 @@ impl SensorSuite {
                 120.0,
             ),
             tilt: DualRedundantSensor::new(
-                "기울기",
+                "좌우 기울기",
                 "도",
                 "주 기울기 센서",
                 "예비 기울기 센서",
+                -85.0,
+                85.0,
+                12.0,
+            ),
+            pitch_tilt: DualRedundantSensor::new(
+                "앞뒤 기울기",
+                "도",
+                "주 앞뒤 기울기 센서",
+                "예비 앞뒤 기울기 센서",
                 -85.0,
                 85.0,
                 12.0,

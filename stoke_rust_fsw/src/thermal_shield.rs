@@ -1,11 +1,14 @@
 //! ============================================================================
-//! thermal_shield.rs — 능동 냉각 금속 열차폐막 온도 제어기
+//! thermal_shield.rs — 능동 냉각 금속 열차폐막 온도 제어기 (누설 절약 모드 포함)
 //! ============================================================================
 //!
 //! 스토크 스페이스의 2단 로켓은 매번 교체해야 하는 타일 대신,
 //! 내부로 차가운 냉각제(수소)를 순환시키는 '능동 냉각 금속 열차폐막'을 사용합니다.
 //! 대기권 재진입 시 공기 마찰로 온도가 급상승하면 냉각 유량 밸브를
 //! 0% ~ 100%까지 자동으로 더 크게 열어 열차폐막을 섭씨 1,200도 이하로 방어합니다.
+//!
+//! 냉각제 배관 누설 등으로 잔량이 30% 미만으로 떨어지면 '냉각제 절약 방어 모드'로
+//! 자동 전환해 냉각제 소모를 줄이면서 안전 한계(섭씨 1,200도) 아래로 버텨냅니다.
 
 use std::fmt;
 
@@ -17,6 +20,8 @@ pub const COOLING_START_TEMP_C: f64 = 300.0;
 pub const FULL_COOLING_TEMP_C: f64 = 1000.0;
 /// 물리적 절대영도 한계 (섭씨 -273.15도 미만은 불가능한 센서/입력 오류)
 pub const ABSOLUTE_ZERO_C: f64 = -273.15;
+/// 냉각제 절약 방어 모드가 자동으로 켜지는 잔량 기준 (%)
+pub const CONSERVATION_THRESHOLD_PCT: f64 = 30.0;
 
 /// 열차폐막 제어 모드
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +32,8 @@ pub enum ThermalMode {
     ActiveCooling,
     /// 재진입 최고 발열 구간 방어를 위해 밸브를 100% 연 상태
     MaxCoolingDefense,
+    /// 냉각제 잔량 30% 미만에서 유량을 아껴 안전 한계 아래로 버티는 절약 방어 모드
+    ConservationMode,
 }
 
 impl ThermalMode {
@@ -35,6 +42,7 @@ impl ThermalMode {
             ThermalMode::Standby => "냉각 대기",
             ThermalMode::ActiveCooling => "능동 냉각",
             ThermalMode::MaxCoolingDefense => "최대 냉각 방어",
+            ThermalMode::ConservationMode => "냉각제 절약 방어",
         }
     }
 }
@@ -85,6 +93,10 @@ pub struct ThermalControlOutput {
     pub coolant_remaining_pct: f64,
     /// 현재 열차폐막 제어 모드
     pub mode: ThermalMode,
+    /// 냉각제 절약 방어 모드 활성화 여부
+    pub conservation_active: bool,
+    /// 이번 단계에서 배관 누설로 빠져나간 냉각제 손실 (%)
+    pub leak_loss_pct: f64,
 }
 
 /// 능동 냉각 금속 열차폐막 제어기
@@ -92,6 +104,7 @@ pub struct ThermalControlOutput {
 pub struct ThermalShieldController {
     valve_open_pct: f64,
     coolant_remaining_pct: f64,
+    leak_rate_pct_per_step: f64,
 }
 
 impl Default for ThermalShieldController {
@@ -105,6 +118,7 @@ impl ThermalShieldController {
         Self {
             valve_open_pct: 0.0,
             coolant_remaining_pct: 100.0,
+            leak_rate_pct_per_step: 0.0,
         }
     }
 
@@ -116,10 +130,22 @@ impl ThermalShieldController {
         self.coolant_remaining_pct
     }
 
-    /// 단위 테스트에서 부분 잔량 및 고갈 상황을 검증하기 위한 설정 메서드
-    #[cfg(test)]
+    /// 배관 누설을 주입합니다 (단계당 누설량 %, 최대 15% 제한).
+    pub fn inject_coolant_leak(&mut self, leak_rate_pct_per_step: f64) {
+        if leak_rate_pct_per_step.is_finite() {
+            self.leak_rate_pct_per_step = leak_rate_pct_per_step.clamp(0.0, 15.0);
+        }
+    }
+
+    pub fn leak_rate_pct(&self) -> f64 {
+        self.leak_rate_pct_per_step
+    }
+
+    /// 단위 테스트 및 커스텀 초기 잔량 설정 메서드
     pub fn set_coolant_remaining_pct(&mut self, pct: f64) {
-        self.coolant_remaining_pct = pct.clamp(0.0, 100.0);
+        if pct.is_finite() {
+            self.coolant_remaining_pct = pct.clamp(0.0, 100.0);
+        }
     }
 
     /// 측정된 열차폐막 온도(섭씨)와 재진입 여부에 따라 냉각 밸브 개방률을 결정합니다.
@@ -141,7 +167,32 @@ impl ThermalShieldController {
             });
         }
 
-        let (valve_open_pct, mode) = if !is_reentry && measured_temp_c < COOLING_START_TEMP_C {
+        // 배관 누설이 발생한 경우 실제 누설 손실을 먼저 차감
+        let leak_loss_pct = if self.leak_rate_pct_per_step > 0.0 {
+            let loss = self.leak_rate_pct_per_step.min(self.coolant_remaining_pct);
+            self.coolant_remaining_pct = (self.coolant_remaining_pct - loss).max(0.0);
+            loss
+        } else {
+            0.0
+        };
+
+        // 잔량이 30% 미만이고 누설 중(또는 최고 온도 미만)이면 냉각제 절약 방어 모드 가동
+        let conservation_active = self.coolant_remaining_pct < CONSERVATION_THRESHOLD_PCT
+            && (self.leak_rate_pct_per_step > 0.0 || measured_temp_c < FULL_COOLING_TEMP_C);
+
+        let (valve_open_pct, mode) = if conservation_active {
+            if measured_temp_c < 550.0 {
+                (0.0, ThermalMode::ConservationMode)
+            } else if measured_temp_c >= 1140.0 {
+                // 안전 한계(1,200 섭씨) 직전에는 절약 중이라도 100% 긴급 방어
+                (100.0, ThermalMode::ConservationMode)
+            } else {
+                // 550 섭씨(15%) ~ 1,140 섭씨(85%) 절약형 곡선 제어
+                let ratio = (measured_temp_c - 550.0) / (1140.0 - 550.0);
+                let open = (15.0 + ratio * 70.0).clamp(15.0, 85.0);
+                (open, ThermalMode::ConservationMode)
+            }
+        } else if !is_reentry && measured_temp_c < COOLING_START_TEMP_C {
             (0.0, ThermalMode::Standby)
         } else if measured_temp_c <= COOLING_START_TEMP_C {
             if is_reentry {
@@ -163,8 +214,9 @@ impl ThermalShieldController {
             return Err(ThermalError::CoolantDepleted);
         }
 
-        // 실제 남은 냉각제만큼만 냉각력이 발휘되도록 비례 축소합니다.
-        let requested_usage = (valve_open_pct / 100.0) * 3.8;
+        // 절약 모드에서는 밸브 개방당 소비 계수를 낮춰 남은 냉각제로 최대한 오래 방어
+        let usage_factor = if conservation_active { 2.4 } else { 3.8 };
+        let requested_usage = (valve_open_pct / 100.0) * usage_factor;
         let available_ratio = if requested_usage > 0.0 {
             (self.coolant_remaining_pct / requested_usage).min(1.0)
         } else {
@@ -180,6 +232,8 @@ impl ThermalShieldController {
             cooling_power_c,
             coolant_remaining_pct: self.coolant_remaining_pct,
             mode,
+            conservation_active,
+            leak_loss_pct,
         })
     }
 }

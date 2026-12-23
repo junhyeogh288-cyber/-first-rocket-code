@@ -1,0 +1,95 @@
+name: Rocket Flight Software CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  rust-stoke-fsw:
+    name: Rust (stoke_rust_fsw)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Rust 안정 버전 및 clippy 설치
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 엄격한 clippy 검사 (unwrap/expect/panic 금지)
+        run: >
+          cargo clippy --manifest-path stoke_rust_fsw/Cargo.toml --all-targets --
+          -D warnings -W clippy::unwrap_used -W clippy::expect_used
+          -W clippy::indexing_slicing -W clippy::panic
+
+      - name: Rust 단위 테스트 18종 실행
+        run: cargo test --manifest-path stoke_rust_fsw/Cargo.toml
+
+      - name: 2축 물리 시뮬레이션 · 1,000회 스트레스 · 수심 엔진 실행
+        run: |
+          cargo run --manifest-path stoke_rust_fsw/Cargo.toml
+          cargo run --manifest-path stoke_rust_fsw/Cargo.toml -- --stress-test
+          cargo run --manifest-path stoke_rust_fsw/Cargo.toml -- --soosim
+
+      - name: 리플레이 데이터 JSON / JS 문법 검증
+        run: |
+          python3 -m json.tool stoke_replay_data.json > /dev/null
+          node --check stoke_replay_data.js
+
+  c-obs-software:
+    name: C (obs_software)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 엄격 컴파일 및 테스트 (12종)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -Wconversion -Wformat-truncation=2 -std=c99 \
+            obs_software/obs_core.c obs_software/main_sim.c -o /tmp/obs_test
+          /tmp/obs_test
+
+      - name: ASan/UBSan 메모리·미정의 동작 검사
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -std=c99 \
+            obs_software/obs_core.c obs_software/main_sim.c -o /tmp/obs_asan
+          /tmp/obs_asan
+
+  verilog-obs-hardware:
+    name: Verilog (obs_hardware)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Icarus Verilog 설치 및 테스트벤치 실행 (9종)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+          iverilog -g2001 -Wall -o /tmp/voter_sim \
+            obs_hardware/tmr_voter_watchdog.v obs_hardware/tb_tmr_voter_watchdog.v
+          vvp /tmp/voter_sim
+
+  web-js-tests:
+    name: Web JavaScript (OBC & Replay UI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: JavaScript 문법 검사 및 단위 테스트 (7종)
+        run: |
+          node --check obc.js
+          node --check ui.js
+          node --check stoke_replay_data.js
+          node tests/test_obc.js

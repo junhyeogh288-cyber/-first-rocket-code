@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>로켓 비행 컴퓨터(OBC) 3중화 통제실 시뮬레이터</title>
+  <title>통합 로켓 비행 컴퓨터 통제실 (OBC · 스토크 8추력기 · 수심 SOOSIM-V1)</title>
   <meta
     name="description"
-    content="3중화 CPU 다수결 투표(TMR), 워치독 자동 재부팅, 상태 머신, 자동 노즐 균형 제어를 직접 실험하는 로켓 비행 컴퓨터 시뮬레이터"
+    content="3중화 CPU 다수결 투표(TMR), 스토크 2축 재진입 8추력기 차동 추력, 수심(SOOSIM-V1) 엔진 감시·보호 관제 통합 시뮬레이터"
   />
   <!-- 별도 외부 서버 요청 없이 오프라인·GitHub Pages 어디서나 오류 없이 표시되는 인라인 파비콘 -->
   <link
@@ -21,6 +21,51 @@
        전체 발사 통제실 컨테이너
        ======================================================================== -->
   <div class="control-room">
+
+    <!-- 상단 통합 관제실 3개 모드 전환 탭 -->
+    <nav class="global-tab-bar" role="tablist" aria-label="통합 관제실 모드 전환">
+      <button
+        id="tab-btn-obc"
+        type="button"
+        class="global-tab-btn active"
+        data-tab="obc"
+        role="tab"
+        aria-selected="true"
+        aria-controls="view-obc"
+      >
+        <span class="global-tab-title">🚀 중앙 비행 컴퓨터 (기존)</span>
+        <span class="global-tab-sub">3중화 CPU 다수결 · 실시간 고장 주입</span>
+      </button>
+      <button
+        id="tab-btn-stoke"
+        type="button"
+        class="global-tab-btn"
+        data-tab="stoke"
+        role="tab"
+        aria-selected="false"
+        aria-controls="view-stoke"
+      >
+        <span class="global-tab-title">🛰️ 스토크 재진입 &amp; 8추력기</span>
+        <span class="global-tab-sub">Rust 2축 물리 · 1,000회 스트레스</span>
+      </button>
+      <button
+        id="tab-btn-soosim"
+        type="button"
+        class="global-tab-btn"
+        data-tab="soosim"
+        role="tab"
+        aria-selected="false"
+        aria-controls="view-soosim"
+      >
+        <span class="global-tab-title">⚡ 수심(SOOSIM-V1) 엔진 관제</span>
+        <span class="global-tab-sub">양극 배럴 · 500 암페어 · 3 테슬라</span>
+      </button>
+    </nav>
+
+    <!-- ======================================================================
+         [탭 1] 중앙 비행 컴퓨터 (기존 3중화 CPU 시뮬레이터)
+         ====================================================================== -->
+    <div id="view-obc" class="app-view" role="tabpanel" aria-labelledby="tab-btn-obc">
 
     <!-- ======================================================================
          상단 헤더: 임무 제목, 현재 상태 배지, 회사별 비행 컴퓨터 철학 비교 모드 선택
@@ -392,6 +437,349 @@
         </div>
       </section>
     </main>
+    </div><!-- /#view-obc -->
+
+    <!-- ======================================================================
+         [탭 2] 스토크 재진입 & 8추력기 리플레이 (Rust 2축 물리 + 1,000회 검증)
+         ====================================================================== -->
+    <div id="view-stoke" class="app-view hidden" role="tabpanel" aria-labelledby="tab-btn-stoke">
+      <div id="stoke-missing-banner" class="missing-data-banner hidden" role="alert">
+        리플레이 데이터(stoke_replay_data.js)를 찾을 수 없습니다. <code>stoke_rust_fsw</code> 폴더에서 <code>cargo run</code>을 먼저 실행해 주세요.
+      </div>
+
+      <header class="replay-header panel">
+        <div class="replay-title-wrap">
+          <div class="brand-title-row">
+            <h2>스토크 스페이스 2축 재진입 &amp; 8추력기 리플레이</h2>
+            <span id="stoke-state-badge" class="status-badge badge-idle">대기</span>
+            <span id="stoke-conservation-badge" class="status-badge badge-warn hidden">냉각제 절약 방어</span>
+          </div>
+          <p class="replay-subtitle">
+            Rust 무-패닉 2축 물리 엔진이 생성한 대기권 재진입~수직 착륙 데이터와 1,000회 무작위 고장 검증 결과를 재생합니다.
+          </p>
+        </div>
+        <div class="replay-controls">
+          <div class="replay-btn-row">
+            <button id="stoke-btn-play" type="button" class="btn btn-primary btn-sm">▶ 재생</button>
+            <button id="stoke-btn-restart" type="button" class="btn btn-secondary btn-sm">↺ 처음부터</button>
+            <label class="speed-label">
+              배속
+              <select id="stoke-speed-select" class="speed-select" aria-label="스토크 리플레이 배속">
+                <option value="0.5">0.5배</option>
+                <option value="1" selected>1배</option>
+                <option value="2">2배</option>
+                <option value="4">4배</option>
+              </select>
+            </label>
+          </div>
+          <div class="slider-row">
+            <input id="stoke-step-slider" type="range" min="0" max="0" value="0" aria-label="스토크 비행 단계 이동" />
+            <span id="stoke-step-label" class="mono slider-label">1 / 1 단계 · 0.0 초</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="telemetry-strip replay-telemetry" aria-label="스토크 주요 비행 수치">
+        <div class="tele-cell">
+          <span class="tele-label">고도</span>
+          <strong id="stoke-alt" class="tele-value mono">0 미터</strong>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-label">하강 속도</span>
+          <strong id="stoke-vel" class="tele-value mono">0 초속 미터</strong>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-label">남은 연료</span>
+          <strong id="stoke-fuel" class="tele-value mono">100.0 %</strong>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-label">열차폐막 온도</span>
+          <strong id="stoke-temp" class="tele-value mono">0.0 섭씨</strong>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-label">평균 추력 / 정상 기수</span>
+          <strong id="stoke-avg-thrust" class="tele-value mono">0.0 % (8/8기)</strong>
+        </div>
+      </section>
+
+      <main class="replay-grid-3">
+        <!-- 왼쪽: 위에서 내려다본 8개 추력기 원형 게이지 -->
+        <section class="panel replay-panel">
+          <div class="panel-header">
+            <h3>8개 추력기 원형 링 (상단 시점)</h3>
+            <span id="stoke-healthy-pill" class="mini-pill mono">정상 8 / 8기</span>
+          </div>
+          <div id="stoke-ring-wrap" class="replay-canvas-wrap ring-canvas-wrap">
+            <canvas id="stoke-ring-canvas"></canvas>
+          </div>
+          <div class="ring-legend">
+            <span class="legend-item"><i class="legend-dot dot-ok"></i>정상 가동</span>
+            <span class="legend-item"><i class="legend-dot dot-comp"></i>엔진 아웃 보상 발광</span>
+            <span class="legend-item"><i class="legend-dot dot-fail"></i>고장 격리(0%)</span>
+          </div>
+          <div class="channel-row">
+            <span id="stoke-ch-temp" class="channel-pill">온도: 주 센서</span>
+            <span id="stoke-ch-roll" class="channel-pill">좌우: 주 센서</span>
+            <span id="stoke-ch-pitch" class="channel-pill">앞뒤: 주 센서</span>
+          </div>
+        </section>
+
+        <!-- 가운데: 2축 수평계 + 금속 열차폐막 온도 & 냉각제 -->
+        <section class="panel replay-panel">
+          <div class="panel-header">
+            <h3>2축 기울기 수평계 &amp; 능동 냉각 열차폐막</h3>
+            <span class="mini-pill">앞뒤 · 좌우 균형</span>
+          </div>
+          <div id="stoke-horizon-wrap" class="replay-canvas-wrap horizon-canvas-wrap">
+            <canvas id="stoke-horizon-canvas"></canvas>
+          </div>
+          <div class="axis-readout-row">
+            <div class="axis-card">
+              <span>앞뒤 기울기(피치)</span>
+              <strong id="stoke-pitch-val" class="mono">+0.0 도</strong>
+            </div>
+            <div class="axis-card">
+              <span>좌우 기울기(롤)</span>
+              <strong id="stoke-roll-val" class="mono">+0.0 도</strong>
+            </div>
+          </div>
+
+          <div class="thermal-stack">
+            <div class="bar-block">
+              <div class="bar-label-row">
+                <span>금속 열차폐막 온도 (안전 한계 1,200 섭씨)</span>
+                <strong id="stoke-shield-temp-label" class="mono">0.0 섭씨</strong>
+              </div>
+              <div class="shield-thermal-track">
+                <div id="stoke-shield-bar" class="shield-thermal-fill"></div>
+                <span class="threshold-marker" style="left: 92.3%;" title="안전 한계 1,200 섭씨"></span>
+              </div>
+              <div class="bar-scale-row mono">
+                <span>0</span><span>400</span><span>800</span><span>1,200 섭씨</span>
+              </div>
+            </div>
+
+            <div class="bar-block">
+              <div class="bar-label-row">
+                <span>능동 냉각 밸브 개방률</span>
+                <strong id="stoke-valve-val" class="mono">0.0 %</strong>
+              </div>
+              <div class="meter-track">
+                <div id="stoke-valve-bar" class="meter-fill fill-cyan"></div>
+              </div>
+            </div>
+
+            <div class="bar-block">
+              <div class="bar-label-row">
+                <span>냉각제 잔량 (30% 미만 절약 방어 모드)</span>
+                <strong id="stoke-coolant-val" class="mono">100.0 %</strong>
+              </div>
+              <div class="meter-track">
+                <div id="stoke-coolant-bar" class="meter-fill fill-green"></div>
+                <span class="threshold-marker marker-amber" style="left: 30%;" title="절약 방어 진입선 30%"></span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 오른쪽: 1,000회 스트레스 테스트 요약 + 단계별 이벤트 로그 -->
+        <section class="panel replay-panel">
+          <div class="panel-header">
+            <h3>1,000회 스트레스 테스트 생존율</h3>
+            <span id="stoke-stress-total" class="mini-pill mono">1,000 회</span>
+          </div>
+          <div class="stress-card">
+            <div class="stress-hero">
+              <div>
+                <span class="stress-hero-label">전체 착륙 성공률</span>
+                <strong id="stoke-stress-rate" class="stress-hero-val mono">--.-%</strong>
+              </div>
+              <div id="stoke-stress-counts" class="stress-counts mono">
+                착륙 --회 · 비상정지 --회 (추락 --회)
+              </div>
+            </div>
+            <div class="stress-bars">
+              <div class="stress-bar-row">
+                <span>0기 고장</span>
+                <div class="meter-track thin"><div id="stress-bar-0" class="meter-fill fill-green"></div></div>
+                <strong id="stress-val-0" class="mono">--%</strong>
+              </div>
+              <div class="stress-bar-row">
+                <span>1기 고장</span>
+                <div class="meter-track thin"><div id="stress-bar-1" class="meter-fill fill-cyan"></div></div>
+                <strong id="stress-val-1" class="mono">--%</strong>
+              </div>
+              <div class="stress-bar-row">
+                <span>2기 고장</span>
+                <div class="meter-track thin"><div id="stress-bar-2" class="meter-fill fill-amber"></div></div>
+                <strong id="stress-val-2" class="mono">--%</strong>
+              </div>
+              <div class="stress-bar-row">
+                <span>인접 2기</span>
+                <div class="meter-track thin"><div id="stress-bar-adj" class="meter-fill fill-red"></div></div>
+                <strong id="stress-val-adj" class="mono">--%</strong>
+              </div>
+            </div>
+            <div id="stoke-stress-worst" class="stress-worst-box">
+              최악의 고장 조합 불러오는 중...
+            </div>
+          </div>
+
+          <div class="log-section replay-log-section">
+            <div class="section-subhead">
+              <span>단계별 비행 컴퓨터 이벤트 로그</span>
+              <span id="stoke-event-count" class="log-count mono">0 건</span>
+            </div>
+            <div id="stoke-event-log" class="blackbox-log replay-log" role="log" aria-live="polite"></div>
+          </div>
+        </section>
+      </main>
+    </div><!-- /#view-stoke -->
+
+    <!-- ======================================================================
+         [탭 3] 수심(SOOSIM-V1) 엔진 전용 감시·보호 관제
+         ====================================================================== -->
+    <div id="view-soosim" class="app-view hidden" role="tabpanel" aria-labelledby="tab-btn-soosim">
+      <div id="soosim-missing-banner" class="missing-data-banner hidden" role="alert">
+        수심(SOOSIM-V1) 리플레이 데이터(stoke_replay_data.js)를 찾을 수 없습니다. <code>stoke_rust_fsw</code> 폴더에서 <code>cargo run -- --soosim</code>을 먼저 실행해 주세요.
+      </div>
+
+      <header class="replay-header panel">
+        <div class="replay-title-wrap">
+          <div class="brand-title-row">
+            <h2>수심(SOOSIM-V1) 엔진 감시·보호 관제</h2>
+            <span id="soosim-state-badge" class="status-badge badge-idle">대기</span>
+            <span id="soosim-latch-badge" class="status-badge badge-ok">래치 해제</span>
+          </div>
+          <p class="replay-subtitle">
+            양극 연소실 배럴 온도, 나선형 물 냉각 유량, 중앙 음극 방전 전류(500 암페어), 초전도 자기 노즐(3.00 테슬라)을 실시간 감시·보호합니다.
+          </p>
+        </div>
+        <div class="replay-controls">
+          <div class="replay-btn-row">
+            <button id="soosim-btn-play" type="button" class="btn btn-primary btn-sm">▶ 재생</button>
+            <button id="soosim-btn-restart" type="button" class="btn btn-secondary btn-sm">↺ 처음부터</button>
+            <label class="speed-label">
+              배속
+              <select id="soosim-speed-select" class="speed-select" aria-label="수심 엔진 리플레이 배속">
+                <option value="0.5">0.5배</option>
+                <option value="1" selected>1배</option>
+                <option value="2">2배</option>
+                <option value="4">4배</option>
+              </select>
+            </label>
+          </div>
+          <div class="slider-row">
+            <input id="soosim-step-slider" type="range" min="0" max="0" value="0" aria-label="수심 엔진 단계 이동" />
+            <span id="soosim-step-label" class="mono slider-label">1 / 1 단계 · 0.0 초</span>
+          </div>
+        </div>
+      </header>
+
+      <main class="soosim-grid">
+        <div class="soosim-main-col">
+          <!-- 핵심 4종 하드웨어 게이지 -->
+          <section class="gauge-grid" aria-label="수심 엔진 핵심 계기판">
+            <article class="gauge-card panel" id="soosim-card-temp">
+              <div class="gauge-head">
+                <span class="gauge-title">PART-01 양극 배럴 온도</span>
+                <span id="soosim-ch-temp" class="channel-pill">주 센서</span>
+              </div>
+              <strong id="soosim-temp-val" class="gauge-val mono">0 섭씨</strong>
+              <div class="meter-track"><div id="soosim-temp-bar" class="meter-fill fill-green"></div></div>
+              <span class="gauge-meta">경고 800 섭씨 · 즉시 차단 950 섭씨</span>
+            </article>
+
+            <article class="gauge-card panel" id="soosim-card-flow">
+              <div class="gauge-head">
+                <span class="gauge-title">나선형 물 냉각 유량</span>
+                <span id="soosim-ch-flow" class="channel-pill">주 센서</span>
+              </div>
+              <strong id="soosim-flow-val" class="gauge-val mono">100.0 % (40.0 분당 리터)</strong>
+              <div class="meter-track"><div id="soosim-flow-bar" class="meter-fill fill-cyan"></div></div>
+              <span class="gauge-meta">정상 100% (40.0 분당 리터) · 경고 75% 미만 · 차단 45% 미만</span>
+            </article>
+
+            <article class="gauge-card panel" id="soosim-card-curr">
+              <div class="gauge-head">
+                <span class="gauge-title">중앙 음극 방전 전류</span>
+                <span id="soosim-ch-curr" class="channel-pill">주 센서</span>
+              </div>
+              <strong id="soosim-curr-val" class="gauge-val mono">500 암페어</strong>
+              <div class="meter-track"><div id="soosim-curr-bar" class="meter-fill fill-green"></div></div>
+              <span class="gauge-meta">정상 기준 500 암페어 · 경고 560 · 차단 650 암페어</span>
+            </article>
+
+            <article class="gauge-card panel" id="soosim-card-mag">
+              <div class="gauge-head">
+                <span class="gauge-title">초전도 자기 노즐 자기장</span>
+                <span id="soosim-ch-mag" class="channel-pill">주 센서</span>
+              </div>
+              <strong id="soosim-mag-val" class="gauge-val mono">3.00 테슬라</strong>
+              <div class="meter-track"><div id="soosim-mag-bar" class="meter-fill fill-cyan"></div></div>
+              <span class="gauge-meta">정상 기준 3.00 테슬라 · 안전 범위 2.20~3.60 테슬라</span>
+            </article>
+          </section>
+
+          <!-- 수심 엔진 단면도 애니메이션 Canvas -->
+          <section class="panel replay-panel">
+            <div class="panel-header">
+              <h3>SOOSIM-V1 엔진 단면도 실시간 시각화</h3>
+              <span id="soosim-canvas-status" class="mini-pill">플라즈마 · 초전도 자기 노즐</span>
+            </div>
+            <div id="soosim-canvas-wrap" class="replay-canvas-wrap soosim-canvas-wrap">
+              <canvas id="soosim-canvas"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <!-- 오른쪽: 출력 제어 명령, 극치 요약, 보호 이벤트 로그 -->
+        <section class="panel replay-panel soosim-side-col">
+          <div class="panel-header">
+            <h3>엔진 출력 명령 &amp; 보호 요약</h3>
+            <span id="soosim-power-val" class="mini-pill mono">출력 0%</span>
+          </div>
+          <div class="bar-block">
+            <div class="bar-label-row">
+              <span>현재 추력 명령 (정상 100% / 감속 55~70% / 차단 0%)</span>
+              <strong id="soosim-power-text" class="mono">0 %</strong>
+            </div>
+            <div class="meter-track">
+              <div id="soosim-power-bar" class="meter-fill fill-cyan"></div>
+            </div>
+          </div>
+
+          <div class="soosim-extremes-grid">
+            <div class="axis-card">
+              <span>안전 감속 가동</span>
+              <strong id="soosim-sum-derated" class="mono">0 단계</strong>
+            </div>
+            <div class="axis-card">
+              <span>센서 자동 전환</span>
+              <strong id="soosim-sum-failover" class="mono">0 회</strong>
+            </div>
+            <div class="axis-card">
+              <span>최고 배럴 온도</span>
+              <strong id="soosim-sum-maxtemp" class="mono">0 섭씨</strong>
+            </div>
+            <div class="axis-card">
+              <span>최저 자기장</span>
+              <strong id="soosim-sum-minmag" class="mono">0.00 테슬라</strong>
+            </div>
+          </div>
+
+          <div id="soosim-cutoff-box" class="stress-worst-box hidden"></div>
+
+          <div class="log-section replay-log-section">
+            <div class="section-subhead">
+              <span>보호 동작 및 래치 로그</span>
+              <span id="soosim-event-count" class="log-count mono">0 건</span>
+            </div>
+            <div id="soosim-event-log" class="blackbox-log replay-log" role="log" aria-live="polite"></div>
+          </div>
+        </section>
+      </main>
+    </div><!-- /#view-soosim -->
   </div>
 
   <!-- ========================================================================
@@ -459,6 +847,7 @@
 
   <!-- 별도 빌드/서버 없이 로컬 파일(file://)과 GitHub Pages 모두에서 즉시 실행 -->
   <script src="obc.js"></script>
+  <script src="stoke_replay_data.js"></script>
   <script src="ui.js"></script>
 </body>
 </html>
