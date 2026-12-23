@@ -15,6 +15,8 @@ pub const SAFE_TEMP_LIMIT_C: f64 = 1200.0;
 pub const COOLING_START_TEMP_C: f64 = 300.0;
 /// 능동 냉각 밸브를 100% 전면 개방하는 고온 구간 기준 (섭씨 1,000도)
 pub const FULL_COOLING_TEMP_C: f64 = 1000.0;
+/// 물리적 절대영도 한계 (섭씨 -273.15도 미만은 불가능한 센서/입력 오류)
+pub const ABSOLUTE_ZERO_C: f64 = -273.15;
 
 /// 열차폐막 제어 모드
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +42,7 @@ impl ThermalMode {
 /// 열차폐막 제어 오류
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThermalError {
-    /// 온도 값이 숫자가 아님 (NaN / 무한대)
+    /// 온도 값이 숫자가 아니거나 절대영도(-273.15 섭씨) 미만임
     InvalidTemperature(f64),
     /// 냉각제가 완전히 고갈되어 더 이상 열차폐막을 식힐 수 없음
     CoolantDepleted,
@@ -77,7 +79,7 @@ impl fmt::Display for ThermalError {
 pub struct ThermalControlOutput {
     /// 계산된 냉각 유량 밸브 개방률 (0% ~ 100%)
     pub valve_open_pct: f64,
-    /// 이번 단계에서 냉각 순환이 제거할 수 있는 열량 (섭씨 환산)
+    /// 이번 단계에서 냉각 순환이 실제로 제거할 수 있는 열량 (섭씨 환산)
     pub cooling_power_c: f64,
     /// 남은 냉각제 잔량 (0% ~ 100%)
     pub coolant_remaining_pct: f64,
@@ -106,8 +108,18 @@ impl ThermalShieldController {
         }
     }
 
+    pub fn valve_open_pct(&self) -> f64 {
+        self.valve_open_pct
+    }
+
     pub fn coolant_remaining_pct(&self) -> f64 {
         self.coolant_remaining_pct
+    }
+
+    /// 단위 테스트에서 부분 잔량 및 고갈 상황을 검증하기 위한 설정 메서드
+    #[cfg(test)]
+    pub fn set_coolant_remaining_pct(&mut self, pct: f64) {
+        self.coolant_remaining_pct = pct.clamp(0.0, 100.0);
     }
 
     /// 측정된 열차폐막 온도(섭씨)와 재진입 여부에 따라 냉각 밸브 개방률을 결정합니다.
@@ -116,11 +128,11 @@ impl ThermalShieldController {
         measured_temp_c: f64,
         is_reentry: bool,
     ) -> Result<ThermalControlOutput, ThermalError> {
-        if !measured_temp_c.is_finite() {
+        if !measured_temp_c.is_finite() || measured_temp_c < ABSOLUTE_ZERO_C {
             return Err(ThermalError::InvalidTemperature(measured_temp_c));
         }
 
-        // 안전 한계치(섭씨 1,200도)를 먼저 검사해, 초과 시 즉시 비상 오류를 반환합니다.
+        // 안전 한계치(섭씨 1,200도)를 먼저 검사해, 초과 시 밸브를 100%로 열고 비상 오류 반환
         if measured_temp_c > SAFE_TEMP_LIMIT_C {
             self.valve_open_pct = 100.0;
             return Err(ThermalError::OverheatEmergency {
@@ -141,8 +153,8 @@ impl ThermalShieldController {
             (100.0, ThermalMode::MaxCoolingDefense)
         } else {
             // 섭씨 300도(10%) ~ 1,000도(100%) 구간을 선형 비례로 매끄럽게 개방
-            let ratio =
-                (measured_temp_c - COOLING_START_TEMP_C) / (FULL_COOLING_TEMP_C - COOLING_START_TEMP_C);
+            let ratio = (measured_temp_c - COOLING_START_TEMP_C)
+                / (FULL_COOLING_TEMP_C - COOLING_START_TEMP_C);
             let open = (10.0 + ratio * 90.0).clamp(10.0, 100.0);
             (open, ThermalMode::ActiveCooling)
         };
@@ -151,12 +163,17 @@ impl ThermalShieldController {
             return Err(ThermalError::CoolantDepleted);
         }
 
-        // 재진입 15단계 동안 최대 냉각해도 충분한 예비 잔량(50% 이상)이 남도록 설계
-        let usage = (valve_open_pct / 100.0) * 3.8;
-        self.coolant_remaining_pct = (self.coolant_remaining_pct - usage).max(0.0);
+        // 실제 남은 냉각제만큼만 냉각력이 발휘되도록 비례 축소합니다.
+        let requested_usage = (valve_open_pct / 100.0) * 3.8;
+        let available_ratio = if requested_usage > 0.0 {
+            (self.coolant_remaining_pct / requested_usage).min(1.0)
+        } else {
+            1.0
+        };
+        self.coolant_remaining_pct = (self.coolant_remaining_pct - requested_usage).max(0.0);
         self.valve_open_pct = valve_open_pct;
 
-        let cooling_power_c = (valve_open_pct / 100.0) * 260.0;
+        let cooling_power_c = (valve_open_pct / 100.0) * 260.0 * available_ratio;
 
         Ok(ThermalControlOutput {
             valve_open_pct,

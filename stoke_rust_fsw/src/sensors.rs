@@ -7,6 +7,8 @@
 //! [주 센서]와 [예비 센서] 2개씩 장착하고, 매 순간 다음을 검사합니다.
 //!   1) 하드웨어 단선/통신 끊김 여부 (`Err`)
 //!   2) 물리적으로 불가능한 이상 값 여부 (예: 온도 9,999 섭씨, NaN 등)
+//!   3) 주·예비 센서 간 비정상 불일치(허용 범위 안쪽의 급변 오류) 교차 검증
+//!
 //! 주 센서에 문제가 생기면 즉시 로그를 남기고 예비 센서로 전환하며,
 //! 둘 다 고장 나면 `DualSensorFailure` 오류를 반환해 [비상안전모드]를 유도합니다.
 
@@ -35,7 +37,7 @@ pub enum FaultInjection {
     None,
     /// 배선 단선 또는 통신 무응답 등 하드웨어 고장
     HardwareDisconnect,
-    /// 물리 범위를 벗어난 오염된 값 출력 (예: 9,999 섭씨)
+    /// 물리 범위를 벗어나거나 실제값과 크게 다른 오염된 값 출력 (예: 9,999 섭씨, 1,400 섭씨 스파이크)
     CorruptedValue(f64),
 }
 
@@ -72,11 +74,21 @@ impl fmt::Display for SensorError {
                 min,
                 max,
                 unit,
-            } => write!(
-                f,
-                "{} 이상 값 감지({:.1} {}, 허용 범위: {:.1}~{:.1} {})",
-                sensor_name, value, unit, min, max, unit
-            ),
+            } => {
+                if !value.is_finite() {
+                    write!(
+                        f,
+                        "{} 이상 값 감지(숫자 아님(NaN/무한대), 허용 범위: {:.1}~{:.1} {})",
+                        sensor_name, min, max, unit
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{} 이상 값 감지({:.1} {}, 허용 범위: {:.1}~{:.1} {})",
+                        sensor_name, value, unit, min, max, unit
+                    )
+                }
+            }
             SensorError::DualSensorFailure { kind } => {
                 write!(f, "주/예비 {} 센서가 모두 고장 났습니다!", kind)
             }
@@ -137,10 +149,15 @@ impl SingleSensor {
 #[derive(Debug, Clone)]
 pub struct DualRedundantSensor {
     kind: &'static str,
+    unit: &'static str,
     primary: SingleSensor,
     backup: SingleSensor,
     active: SensorChannel,
     failover_count: u32,
+    /// 주 센서와 예비 센서 간 허용 가능한 최대 편차 (초과 시 교차 검증으로 급변한 센서 격리)
+    max_channel_mismatch: f64,
+    /// 직전 제어 주기에서 정상으로 채택된 측정값
+    last_valid: Option<f64>,
 }
 
 impl DualRedundantSensor {
@@ -151,9 +168,11 @@ impl DualRedundantSensor {
         backup_name: &'static str,
         min_valid: f64,
         max_valid: f64,
+        max_channel_mismatch: f64,
     ) -> Self {
         Self {
             kind,
+            unit,
             primary: SingleSensor {
                 name: primary_name,
                 unit,
@@ -170,6 +189,8 @@ impl DualRedundantSensor {
             },
             active: SensorChannel::Primary,
             failover_count: 0,
+            max_channel_mismatch,
+            last_valid: None,
         }
     }
 
@@ -191,38 +212,81 @@ impl DualRedundantSensor {
         self.backup.fault = fault;
     }
 
-    /// 검증된 측정값을 반환합니다. 주 센서 오류 시 즉시 예비 센서로 래치(전환)합니다.
+    /// 검증된 측정값을 반환합니다. 주 센서 오류 또는 교차 불일치 시 즉시 예비 센서로 전환합니다.
     pub fn read(&mut self, true_value: f64) -> Result<SensorReading, SensorError> {
         match self.active {
-            SensorChannel::Primary => match self.primary.read(true_value) {
-                Ok(val) => Ok(SensorReading {
-                    value: val,
-                    active_channel: SensorChannel::Primary,
-                    failover_notice: None,
-                }),
-                Err(primary_err) => match self.backup.read(true_value) {
-                    Ok(backup_val) => {
+            SensorChannel::Primary => {
+                let primary_res = self.primary.read(true_value);
+                let backup_res = self.backup.read(true_value);
+
+                match (primary_res, backup_res) {
+                    (Ok(p_val), Ok(b_val)) => {
+                        if (p_val - b_val).abs() > self.max_channel_mismatch {
+                            // 직전 정상값(없으면 0.0)에서 더 크게 튄 센서를 이상치로 판별합니다.
+                            let ref_val = self.last_valid.unwrap_or(0.0);
+                            if (p_val - ref_val).abs() >= (b_val - ref_val).abs() {
+                                self.active = SensorChannel::Backup;
+                                self.failover_count = self.failover_count.saturating_add(1);
+                                self.last_valid = Some(b_val);
+                                let notice = format!(
+                                    "{}·{} 값 불일치 감지(주 {:.1} {}, 예비 {:.1} {}) → 급변한 주 센서 격리 및 예비 {} 센서로 자동 전환 완료!",
+                                    self.primary.name,
+                                    self.backup.name,
+                                    p_val,
+                                    self.unit,
+                                    b_val,
+                                    self.unit,
+                                    self.kind
+                                );
+                                return Ok(SensorReading {
+                                    value: b_val,
+                                    active_channel: SensorChannel::Backup,
+                                    failover_notice: Some(notice),
+                                });
+                            }
+                        }
+
+                        self.last_valid = Some(p_val);
+                        Ok(SensorReading {
+                            value: p_val,
+                            active_channel: SensorChannel::Primary,
+                            failover_notice: None,
+                        })
+                    }
+                    (Ok(p_val), Err(_)) => {
+                        self.last_valid = Some(p_val);
+                        Ok(SensorReading {
+                            value: p_val,
+                            active_channel: SensorChannel::Primary,
+                            failover_notice: None,
+                        })
+                    }
+                    (Err(primary_err), Ok(b_val)) => {
                         self.active = SensorChannel::Backup;
-                        self.failover_count += 1;
+                        self.failover_count = self.failover_count.saturating_add(1);
+                        self.last_valid = Some(b_val);
                         let notice = format!(
                             "{} 오류 감지({}) → 예비 {} 센서로 무중단 자동 전환 완료!",
                             self.primary.name, primary_err, self.kind
                         );
                         Ok(SensorReading {
-                            value: backup_val,
+                            value: b_val,
                             active_channel: SensorChannel::Backup,
                             failover_notice: Some(notice),
                         })
                     }
-                    Err(_) => Err(SensorError::DualSensorFailure { kind: self.kind }),
-                },
-            },
+                    (Err(_), Err(_)) => Err(SensorError::DualSensorFailure { kind: self.kind }),
+                }
+            }
             SensorChannel::Backup => match self.backup.read(true_value) {
-                Ok(val) => Ok(SensorReading {
-                    value: val,
-                    active_channel: SensorChannel::Backup,
-                    failover_notice: None,
-                }),
+                Ok(val) => {
+                    self.last_valid = Some(val);
+                    Ok(SensorReading {
+                        value: val,
+                        active_channel: SensorChannel::Backup,
+                        failover_notice: None,
+                    })
+                }
                 Err(_) => Err(SensorError::DualSensorFailure { kind: self.kind }),
             },
         }
@@ -232,9 +296,9 @@ impl DualRedundantSensor {
 /// 로켓 비행 컴퓨터에 연결된 전체 이중화 센서 묶음 (열차폐막 온도 + 기체 기울기)
 #[derive(Debug, Clone)]
 pub struct SensorSuite {
-    /// 열차폐막 온도 이중화 센서 (허용 범위: 영하 100 섭씨 ~ 2,500 섭씨)
+    /// 열차폐막 온도 이중화 센서 (허용 범위: 영하 100 ~ 2,500 섭씨, 채널 편차 한계: 120 섭씨)
     pub temperature: DualRedundantSensor,
-    /// 로켓 기울기 이중화 센서 (허용 범위: -85 도 ~ +85 도)
+    /// 로켓 기울기 이중화 센서 (허용 범위: -85 ~ +85 도, 채널 편차 한계: 12 도)
     pub tilt: DualRedundantSensor,
 }
 
@@ -254,6 +318,7 @@ impl SensorSuite {
                 "예비 온도 센서",
                 -100.0,
                 2500.0,
+                120.0,
             ),
             tilt: DualRedundantSensor::new(
                 "기울기",
@@ -262,6 +327,7 @@ impl SensorSuite {
                 "예비 기울기 센서",
                 -85.0,
                 85.0,
+                12.0,
             ),
         }
     }

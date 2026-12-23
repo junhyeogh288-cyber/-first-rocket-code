@@ -41,6 +41,8 @@ pub enum ThrusterError {
     },
     /// 남은 추력기 배치가 비대칭으로 무너져 제어 방정식을 풀 수 없음
     ControlMatrixSingular,
+    /// 비상 안전 차단이 래치되어 추력기를 재점화할 수 없음
+    SafeCutoffLatched,
 }
 
 impl fmt::Display for ThrusterError {
@@ -62,6 +64,9 @@ impl fmt::Display for ThrusterError {
             ),
             ThrusterError::ControlMatrixSingular => {
                 write!(f, "추력기 배분 방정식이 특이 상태라 해를 구할 수 없습니다.")
+            }
+            ThrusterError::SafeCutoffLatched => {
+                write!(f, "비상 안전 차단이 래치되어 추력기를 재점화할 수 없습니다.")
             }
         }
     }
@@ -96,6 +101,8 @@ pub struct ThrusterRingController {
     kp: f64,
     /// 기울어지는 속도를 억제하는 미분 제어 이득
     kd: f64,
+    /// 비상 안전 차단 래치 (true가 되면 모든 추력기가 0%로 잠김)
+    safe_cutoff_latched: bool,
 }
 
 impl Default for ThrusterRingController {
@@ -129,6 +136,7 @@ impl ThrusterRingController {
             arm_y,
             kp: 6.5,
             kd: 2.2,
+            safe_cutoff_latched: false,
         }
     }
 
@@ -164,6 +172,17 @@ impl ThrusterRingController {
         )
     }
 
+    /// 비상 안전 차단이 래치되어 있는지 확인합니다.
+    pub fn is_cutoff_latched(&self) -> bool {
+        self.safe_cutoff_latched
+    }
+
+    /// 비상 안전 차단을 영구 래치하고 모든 추력기를 0%로 정지합니다.
+    pub fn engage_safe_cutoff(&mut self) -> ThrusterCommand {
+        self.safe_cutoff_latched = true;
+        self.shutdown_all()
+    }
+
     /// 각 추력기의 좌우 팔 길이 배열을 읽기 전용으로 반환합니다.
     pub fn arm_x(&self) -> &[f64; THRUSTER_COUNT] {
         &self.arm_x
@@ -185,16 +204,17 @@ impl ThrusterRingController {
     /// 현재 기울기(도)와 기울기 변화 속도(도/초)를 바탕으로
     /// 8기 추력기의 개별 출력(0% ~ 100%)을 계산합니다.
     ///
-    /// - 로켓이 오른쪽(양수 도)으로 기울면 오른쪽(+X) 추력기 출력을 높이고
-    ///   왼쪽(-X) 추력기 출력을 낮춰 수직(0도)으로 되돌립니다.
-    /// - 1기 이상 고장(엔진 아웃) 시 살아있는 추력기만으로 3x3 연립방정식을 풀어
-    ///   [총 추력, 좌우 복원 회전력, 직교 축 균형(=0)]을 동시에 맞춥니다.
+    /// - 비상 안전 차단이 래치된 경우 즉시 `Err(SafeCutoffLatched)`를 반환합니다.
+    /// - `base_throttle_pct == 0.0`일 때는 기울기가 남아 있어도 절대 오점화하지 않습니다.
     pub fn compute_differential_throttling(
         &self,
         base_throttle_pct: f64,
         tilt_deg: f64,
         tilt_rate_deg_s: f64,
     ) -> Result<ThrusterCommand, ThrusterError> {
+        if self.safe_cutoff_latched {
+            return Err(ThrusterError::SafeCutoffLatched);
+        }
         if !base_throttle_pct.is_finite() || !(0.0..=100.0).contains(&base_throttle_pct) {
             return Err(ThrusterError::InvalidInput {
                 detail: "기본 출력은 0% ~ 100% 사이여야 합니다.",
@@ -206,7 +226,8 @@ impl ThrusterRingController {
             });
         }
 
-        if base_throttle_pct == 0.0 && tilt_deg.abs() < 0.01 && tilt_rate_deg_s.abs() < 0.01 {
+        // 엔진 정지 명령(0%) 시에는 기울기 오차가 있어도 절대 한쪽 추력기를 점화하지 않습니다.
+        if base_throttle_pct == 0.0 {
             return Ok(self.shutdown_all());
         }
 
@@ -299,34 +320,24 @@ impl ThrusterRingController {
     }
 }
 
-/// 크래머 공식(Cramer's Rule)으로 3x3 연립방정식을 외부 라이브러리 없이 안전하게 풉니다.
+/// 크래머 공식(Cramer's Rule)으로 3x3 연립방정식을 인덱스 없이 구조 분해하여 안전하게 풉니다.
 fn det3(m: [[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    let [[a, b, c], [d, e, f], [g, h, i]] = m;
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 }
 
 fn solve_3x3_symmetric(m: [[f64; 3]; 3], b: [f64; 3]) -> Result<(f64, f64, f64), ThrusterError> {
+    let [[m00, m01, m02], [m10, m11, m12], [m20, m21, m22]] = m;
+    let [b0, b1, b2] = b;
+
     let d = det3(m);
     if !d.is_finite() || d.abs() < 1e-6 {
         return Err(ThrusterError::ControlMatrixSingular);
     }
 
-    let d0 = det3([
-        [b[0], m[0][1], m[0][2]],
-        [b[1], m[1][1], m[1][2]],
-        [b[2], m[2][1], m[2][2]],
-    ]);
-    let d1 = det3([
-        [m[0][0], b[0], m[0][2]],
-        [m[1][0], b[1], m[1][2]],
-        [m[2][0], b[2], m[2][2]],
-    ]);
-    let d2 = det3([
-        [m[0][0], m[0][1], b[0]],
-        [m[1][0], m[1][1], b[1]],
-        [m[2][0], m[2][1], b[2]],
-    ]);
+    let d0 = det3([[b0, m01, m02], [b1, m11, m12], [b2, m21, m22]]);
+    let d1 = det3([[m00, b0, m02], [m10, b1, m12], [m20, b2, m22]]);
+    let d2 = det3([[m00, m01, b0], [m10, m11, b1], [m20, m21, b2]]);
 
     Ok((d0 / d, d1 / d, d2 / d))
 }

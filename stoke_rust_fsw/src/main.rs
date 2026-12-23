@@ -25,7 +25,6 @@ pub struct StepTelemetry {
     pub shield_temp_c: f64,
     pub temp_channel: SensorChannel,
     pub tilt_deg: f64,
-    pub tilt_channel: SensorChannel,
     pub thermal: ThermalControlOutput,
     pub thrusters: ThrusterCommand,
     pub notices: Vec<String>,
@@ -45,7 +44,9 @@ pub struct MissionSummary {
     pub abort_reason: Option<String>,
     pub step5_failover_logged: bool,
     pub step10_engine_out_active: bool,
+    pub step14_temp_c: f64,
     pub step14_valve_open_pct: f64,
+    pub landing_tilt_deg: f64,
 }
 
 /// 스토크 스페이스 스타일 2단 재사용 로켓 통합 비행 컴퓨터
@@ -54,6 +55,8 @@ pub struct StokeFlightComputer {
     pub sensors: SensorSuite,
     pub thruster_ring: ThrusterRingController,
     pub thermal_shield: ThermalShieldController,
+    last_thruster_cmd: ThrusterCommand,
+    last_abort_reason: Option<String>,
 }
 
 impl Default for StokeFlightComputer {
@@ -64,25 +67,39 @@ impl Default for StokeFlightComputer {
 
 impl StokeFlightComputer {
     pub fn new() -> Self {
+        let thruster_ring = ThrusterRingController::new();
+        let last_thruster_cmd = thruster_ring.shutdown_all();
         Self {
             state_machine: FlightStateMachine::new(),
             sensors: SensorSuite::new(),
-            thruster_ring: ThrusterRingController::new(),
+            thruster_ring,
             thermal_shield: ThermalShieldController::new(),
+            last_thruster_cmd,
+            last_abort_reason: None,
         }
     }
 
-    /// 위험 상황 발생 시 즉시 비상안전모드로 전환하고 모든 추력기를 0%로 차단합니다.
+    pub fn last_thruster_cmd(&self) -> &ThrusterCommand {
+        &self.last_thruster_cmd
+    }
+
+    pub fn last_abort_reason(&self) -> Option<&str> {
+        self.last_abort_reason.as_deref()
+    }
+
+    /// 위험 상황 발생 시 즉시 비상안전모드로 전환하고 모든 추력기를 영구 차단(래치)합니다.
     fn trigger_emergency(&mut self, reason: String) -> String {
         let _ = self.state_machine.enter_emergency_safe_mode();
-        let _ = self.thruster_ring.shutdown_all();
+        self.last_thruster_cmd = self.thruster_ring.engage_safe_cutoff();
+        self.last_abort_reason = Some(reason.clone());
         reason
     }
 
     /// 비행 제어 1단계 실행:
+    ///   0) 비상안전모드/추력기 차단 래치 및 고도·속도 입력 유효성 검사
     ///   1) 이중화 온도·기울기 센서 읽기 & 자동 페일오버
     ///   2) 능동 냉각 열차폐막 밸브 계산 & 과열 감시
-    ///   3) 8기 원형 추력기 차동 추력 및 엔진 아웃 보상 계산
+    ///   3) 8기 원형 추력기 차동 추력 및 엔진 아웃 보상 계산 (지상 단계는 0% 강제)
     pub fn step_control(
         &mut self,
         altitude_m: f64,
@@ -92,6 +109,29 @@ impl StokeFlightComputer {
         true_tilt_rate_deg_s: f64,
         base_throttle_pct: f64,
     ) -> Result<StepTelemetry, String> {
+        // 0단계: 비상안전모드 래치 상태에서는 어떤 정상 값이 들어와도 재점화를 거부합니다.
+        if self.state_machine.current() == FlightState::EmergencySafeMode
+            || self.thruster_ring.is_cutoff_latched()
+        {
+            return Err(
+                "비상안전모드 래치 상태: 모든 추력기가 영구 차단되어 비행을 재개할 수 없습니다."
+                    .to_string(),
+            );
+        }
+
+        if !altitude_m.is_finite() || altitude_m < 0.0 {
+            return Err(self.trigger_emergency(format!(
+                "비상안전모드 진입: 유효하지 않은 고도 값({} 미터)",
+                altitude_m
+            )));
+        }
+        if !velocity_mps.is_finite() || velocity_mps < 0.0 {
+            return Err(self.trigger_emergency(format!(
+                "비상안전모드 진입: 유효하지 않은 속도 값({} 초속 미터)",
+                velocity_mps
+            )));
+        }
+
         let mut notices: Vec<String> = Vec::new();
 
         // 1단계: 이중화 온도 센서 검증 및 읽기
@@ -121,7 +161,8 @@ impl StokeFlightComputer {
         };
 
         // 3단계: 능동 냉각 금속 열차폐막 온도 제어
-        let is_reentry = self.state_machine.current() == FlightState::AtmosphericReentry;
+        let current_state = self.state_machine.current();
+        let is_reentry = current_state == FlightState::AtmosphericReentry;
         let thermal = match self.thermal_shield.update(temp_reading.value, is_reentry) {
             Ok(output) => output,
             Err(err) => {
@@ -129,9 +170,17 @@ impl StokeFlightComputer {
             }
         };
 
-        // 4단계: 8기 원형 추력기 차동 추력 및 엔진 아웃 보상 계산
+        // 4단계: 지상 대기/착륙완료 단계에서는 호출자가 큰 출력을 요청해도 0%로 강제합니다.
+        let effective_throttle_pct = match current_state {
+            FlightState::PadIdle | FlightState::Landed => 0.0,
+            FlightState::OrbitalFlight
+            | FlightState::AtmosphericReentry
+            | FlightState::LandingBurn
+            | FlightState::EmergencySafeMode => base_throttle_pct,
+        };
+
         let thrusters = match self.thruster_ring.compute_differential_throttling(
-            base_throttle_pct,
+            effective_throttle_pct,
             tilt_reading.value,
             true_tilt_rate_deg_s,
         ) {
@@ -141,14 +190,15 @@ impl StokeFlightComputer {
             }
         };
 
+        self.last_thruster_cmd = thrusters.clone();
+
         Ok(StepTelemetry {
-            state: self.state_machine.current(),
+            state: current_state,
             altitude_m,
             velocity_mps,
             shield_temp_c: temp_reading.value,
             temp_channel: temp_reading.active_channel,
             tilt_deg: tilt_reading.value,
-            tilt_channel: tilt_reading.active_channel,
             thermal,
             thrusters,
             notices,
@@ -216,7 +266,9 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
             abort_reason: Some("초기 상태 전환 실패".to_string()),
             step5_failover_logged: false,
             step10_engine_out_active: false,
+            step14_temp_c: 0.0,
             step14_valve_open_pct: 0.0,
+            landing_tilt_deg: 0.0,
         };
     }
 
@@ -240,7 +292,7 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
           440.0,   350.0,   275.0,   215.0,   170.0,
           120.0,    65.0,    22.0,     4.0,     0.0,
     ];
-    // 각 단계 공기 마찰 가열량 (섭씨 환산) — 14단계에서 최고 발열 구간 형성
+    // 각 단계 공기 마찰 가열량 (섭씨 환산) — 인위적 상한 고정 없이 14단계에서 자연 최고 발열 형성
     const AERO_HEAT_C: [f64; 20] = [
         120.0, 145.0, 165.0, 185.0, 210.0,
         225.0, 240.0, 255.0, 270.0, 285.0,
@@ -250,7 +302,7 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
 
     let mut true_temp_c = 280.0;
     let mut prev_cooling_power_c = 0.0;
-    let mut true_tilt_deg = 0.5;
+    let mut true_tilt_deg: f64 = 0.5;
     let mut true_tilt_rate_deg_s = 0.0;
 
     let mut max_shield_temp_c = 0.0;
@@ -259,6 +311,7 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
     let mut abort_reason: Option<String> = None;
     let mut step5_failover_logged = false;
     let mut step10_engine_out_active = false;
+    let mut step14_temp_c = 0.0;
     let mut step14_valve_open_pct = 0.0;
 
     for step in 1..=20 {
@@ -285,18 +338,15 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
                     }
                 }
                 Err(err) => {
-                    let msg = format!("비상안전모드 진입: {}", err);
-                    let _ = fc.state_machine.enter_emergency_safe_mode();
-                    abort_reason = Some(msg);
+                    abort_reason = Some(fc.trigger_emergency(format!("비상안전모드 진입: {}", err)));
                     break;
                 }
             }
         }
 
-        // 이전 단계 능동 냉각 효과를 반영해 이번 단계 실제 열차폐막 온도 계산
+        // 이전 단계 능동 냉각 효과를 반영해 이번 단계 실제 열차폐막 온도 계산 (인위적 상한 제거!)
         let natural_cool = if step >= 15 { 130.0 } else { 20.0 };
-        true_temp_c = (true_temp_c + aero_heat_c - prev_cooling_power_c - natural_cool)
-            .clamp(120.0, 1_160.0);
+        true_temp_c = (true_temp_c + aero_heat_c - prev_cooling_power_c - natural_cool).max(120.0);
 
         // [돌발 상황 1 — 5단계] 주 온도 센서 고장 (물리 불가능 값 9,999 섭씨 출력)
         if step == 5 {
@@ -320,18 +370,15 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
                     }
                 }
                 Err(err) => {
-                    abort_reason = Some(err.to_string());
+                    abort_reason = Some(fc.trigger_emergency(err.to_string()));
                     break;
                 }
             }
         }
 
-        // [돌발 상황 3 — 14단계] 재진입 최고 발열 구간 연출 (능동 냉각 밸브 100% 개방 확인)
-        if step == 14 {
-            true_temp_c = 1_110.0;
-            if verbose {
-                println!("\n🔥 [14단계 최고 발열 구간] 대기 마찰열 급증! 금속 열차폐막 능동 냉각 밸브 최대 방어 가동!");
-            }
+        // [돌발 상황 3 — 14단계] 재진입 최고 발열 구간 안내 (온도 덮어쓰기 없이 실제 열수지 결과 사용)
+        if step == 14 && verbose {
+            println!("\n🔥 [14단계 최고 발열 구간] 대기 마찰열 급증! 금속 열차폐막 능동 냉각 밸브 최대 방어 가동!");
         }
 
         // 단계별 기본 추력 설정 (착륙완료 단계인 20단계는 엔진 정지 0%)
@@ -345,14 +392,19 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
             20.0
         };
 
-        // 20단계: 지면 터치다운 직전 완전 수직·정지 후 [착륙완료] 전환
+        // 20단계: 실제 수직 자세(±5.0도 이하)와 저속(10 초속 미터 이하)을 검증한 뒤에만 착륙완료 전환
         if step == 20 {
-            true_tilt_deg = 0.0;
-            true_tilt_rate_deg_s = 0.0;
+            if true_tilt_deg.abs() > 5.0 || velocity_mps > 10.0 {
+                abort_reason = Some(fc.trigger_emergency(format!(
+                    "비상안전모드 진입: 착륙 안전 조건 미충족(기울기 {:.1} 도, 속도 {:.1} 초속 미터)",
+                    true_tilt_deg, velocity_mps
+                )));
+                break;
+            }
             match fc.state_machine.transition(FlightState::Landed) {
                 Ok(_) => {}
                 Err(err) => {
-                    abort_reason = Some(err.to_string());
+                    abort_reason = Some(fc.trigger_emergency(err.to_string()));
                     break;
                 }
             }
@@ -381,6 +433,7 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
                     step10_engine_out_active = true;
                 }
                 if step == 14 {
+                    step14_temp_c = tel.shield_temp_c;
                     step14_valve_open_pct = tel.thermal.valve_open_pct;
                 }
 
@@ -420,19 +473,17 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
                     }
                 }
 
-                // 자세 동역학 업데이트: 복원 회전력(net_pitch_torque)이 양수일 때 오른쪽 기울기를 0도로 되돌림
-                if step < 19 {
+                // 폐루프 자세 동역학 업데이트 (인위적인 기울기 0도 강제 초기화 제거)
+                if step < 20 {
                     let restoring_accel = -tel.thrusters.net_pitch_torque * 0.085;
                     let damping = -true_tilt_rate_deg_s * 0.72;
                     true_tilt_rate_deg_s += restoring_accel + damping;
-                    true_tilt_deg = (true_tilt_deg + true_tilt_rate_deg_s * 0.85).clamp(-35.0, 35.0);
+                    true_tilt_deg =
+                        (true_tilt_deg + true_tilt_rate_deg_s * 0.85).clamp(-35.0, 35.0);
                     if true_tilt_deg.abs() < 0.35 && true_tilt_rate_deg_s.abs() < 0.35 {
                         true_tilt_deg *= 0.4;
                         true_tilt_rate_deg_s *= 0.4;
                     }
-                } else {
-                    true_tilt_deg = 0.0;
-                    true_tilt_rate_deg_s = 0.0;
                 }
             }
             Err(reason) => {
@@ -457,7 +508,9 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
         abort_reason,
         step5_failover_logged,
         step10_engine_out_active,
+        step14_temp_c,
         step14_valve_open_pct,
+        landing_tilt_deg: true_tilt_deg,
     };
 
     if verbose {
@@ -481,6 +534,7 @@ pub fn run_reentry_landing_simulation(verbose: bool) -> MissionSummary {
             "  • 정상 추력기 유지   : {} / {} 기 (3번 고장 보상 후 수직 착륙)",
             summary.healthy_thrusters_final, THRUSTER_COUNT
         );
+        println!("  • 최종 착륙 기울기   : {:+.2} 도", summary.landing_tilt_deg);
         println!("==========================================================================");
     }
 
@@ -495,11 +549,13 @@ fn main() {
 }
 
 // ============================================================================
-// 자동 단위 테스트 6종 (테스트 코드에서도 .unwrap() / .expect() 없이 작성)
+// 자동 단위 테스트 10종 (테스트 코드에서도 .unwrap() / .expect() / panic! 0건)
 // ============================================================================
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thermal_shield::ThermalError;
+    use thruster_ring::ThrusterError;
 
     /// [테스트 1] 잘못된 상태 전환 차단 검증
     #[test]
@@ -507,18 +563,14 @@ mod tests {
         let mut sm = FlightStateMachine::new();
         assert_eq!(sm.current(), FlightState::PadIdle);
 
-        // 발사대기에서 대기권재진입이나 착륙완료로 바로 건너뛰면 Err로 차단
         assert!(sm.transition(FlightState::AtmosphericReentry).is_err());
         assert!(sm.transition(FlightState::Landed).is_err());
         assert_eq!(sm.current(), FlightState::PadIdle);
 
-        // 정상 진입: 발사대기 -> 궤도비행
         assert!(sm.transition(FlightState::OrbitalFlight).is_ok());
-        // 궤도비행 중 갑자기 착륙완료로 점프 시도 -> 차단!
         assert!(sm.transition(FlightState::Landed).is_err());
         assert_eq!(sm.current(), FlightState::OrbitalFlight);
 
-        // 정상 완주 후에는 어떤 전환도 불가
         assert!(sm.transition(FlightState::AtmosphericReentry).is_ok());
         assert!(sm.transition(FlightState::LandingBurn).is_ok());
         assert!(sm.transition(FlightState::Landed).is_ok());
@@ -528,7 +580,7 @@ mod tests {
 
     /// [테스트 2] 주 센서 이상 값/단선 시 예비 센서 자동 전환 + 둘 다 고장 시 비상안전모드
     #[test]
-    fn test_dual_sensor_auto_failover_and_dual_failure() {
+    fn test_dual_sensor_auto_failover_and_dual_failure() -> Result<(), String> {
         let mut fc = StokeFlightComputer::new();
         assert!(fc.state_machine.transition(FlightState::OrbitalFlight).is_ok());
         assert!(fc
@@ -536,103 +588,147 @@ mod tests {
             .transition(FlightState::AtmosphericReentry)
             .is_ok());
 
-        // 주 온도 센서가 물리 불가능 값(9,999 섭씨) 출력 -> 예비 센서로 무중단 자동 전환
         fc.sensors
             .temperature
             .inject_primary_fault(FaultInjection::CorruptedValue(9_999.0));
-        match fc.step_control(30_000.0, 1_000.0, 750.0, 0.0, 0.0, 30.0) {
-            Ok(tel) => {
-                assert_eq!(tel.temp_channel, SensorChannel::Backup);
-                assert!((tel.shield_temp_c - 750.0).abs() < 1e-6);
-                assert!(tel.notices.iter().any(|n| n.contains("자동 전환")));
-                assert_eq!(fc.sensors.temperature.failover_count(), 1);
-            }
-            Err(e) => assert!(false, "단일 주 센서 고장은 복구되어야 합니다: {}", e),
-        }
+        let tel = fc
+            .step_control(30_000.0, 1_000.0, 750.0, 0.0, 0.0, 30.0)
+            .map_err(|e| format!("단일 주 센서 고장은 복구되어야 합니다: {}", e))?;
 
-        // 예비 온도 센서까지 단선 -> 즉시 [비상안전모드] 진입!
+        assert_eq!(tel.temp_channel, SensorChannel::Backup);
+        assert!((tel.shield_temp_c - 750.0).abs() < 1e-6);
+        assert!(tel.notices.iter().any(|n| n.contains("자동 전환")));
+        assert_eq!(fc.sensors.temperature.failover_count(), 1);
+
+        // 예비 센서까지 단선 -> 즉시 비상안전모드 및 추력기 영구 차단 래치
         fc.sensors
             .temperature
             .inject_backup_fault(FaultInjection::HardwareDisconnect);
         let result = fc.step_control(28_000.0, 900.0, 760.0, 0.0, 0.0, 30.0);
         assert!(result.is_err());
         assert_eq!(fc.state_machine.current(), FlightState::EmergencySafeMode);
+        assert!(fc.thruster_ring.is_cutoff_latched());
+        Ok(())
     }
 
-    /// [테스트 3] 8기 추력기 차동 추력 방향 검증 (오른쪽 기울기 vs 왼쪽 기울기)
+    /// [테스트 3] 허용 범위 내 급변(주 1,400 섭씨 vs 예비 650 섭씨) 교차 검증 자동 전환
     #[test]
-    fn test_differential_throttling_direction() {
+    fn test_sensor_in_range_spike_cross_validation() -> Result<(), String> {
+        let mut fc = StokeFlightComputer::new();
+        assert!(fc.state_machine.transition(FlightState::OrbitalFlight).is_ok());
+        assert!(fc
+            .state_machine
+            .transition(FlightState::AtmosphericReentry)
+            .is_ok());
+
+        // 정상 기준값 640 섭씨를 먼저 1회 기록
+        let _ = fc
+            .step_control(32_000.0, 1_100.0, 640.0, 0.0, 0.0, 20.0)
+            .map_err(|e| format!("정상 측정 실패: {}", e))?;
+
+        // 주 센서만 물리 범위(-100~2500) 안쪽의 비정상 급변(1,400 섭씨) 출력
+        fc.sensors
+            .temperature
+            .inject_primary_fault(FaultInjection::CorruptedValue(1_400.0));
+        let tel = fc
+            .step_control(30_000.0, 1_000.0, 650.0, 0.0, 0.0, 20.0)
+            .map_err(|e| format!("교차 검증 전환 실패: {}", e))?;
+
+        assert_eq!(tel.temp_channel, SensorChannel::Backup);
+        assert!((tel.shield_temp_c - 650.0).abs() < 1e-6);
+        assert!(tel.notices.iter().any(|n| n.contains("불일치 감지")));
+        assert_eq!(fc.sensors.temperature.failover_count(), 1);
+        Ok(())
+    }
+
+    /// [테스트 4] 8기 추력기 차동 추력 방향 검증 + 0% 명령 시 오점화 방지
+    #[test]
+    fn test_differential_throttling_direction() -> Result<(), String> {
         let ring = ThrusterRingController::new();
         let arms = ring.arm_x();
 
-        // 오른쪽(+10도)으로 기울어지면 오른쪽(+X) 추력기 출력 > 왼쪽(-X) 추력기 출력
-        match ring.compute_differential_throttling(50.0, 10.0, 0.0) {
-            Ok(cmd) => {
-                let mut right_sum = 0.0;
-                let mut left_sum = 0.0;
-                for i in 0..THRUSTER_COUNT {
-                    if let (Some(t), Some(x)) = (cmd.throttles_pct.get(i), arms.get(i)) {
-                        if *x > 0.0 {
-                            right_sum += *t;
-                        } else {
-                            left_sum += *t;
-                        }
-                    }
+        let right_cmd = ring
+            .compute_differential_throttling(50.0, 10.0, 0.0)
+            .map_err(|e| format!("오른쪽 차동 추력 실패: {}", e))?;
+        let mut right_sum = 0.0;
+        let mut left_sum = 0.0;
+        for i in 0..THRUSTER_COUNT {
+            if let (Some(t), Some(x)) = (right_cmd.throttles_pct.get(i), arms.get(i)) {
+                if *x > 0.0 {
+                    right_sum += *t;
+                } else {
+                    left_sum += *t;
                 }
-                assert!(right_sum > left_sum);
-                assert!(cmd.net_pitch_torque > 0.0);
             }
-            Err(e) => assert!(false, "차동 추력 계산 실패: {}", e),
         }
+        assert!(right_sum > left_sum);
+        assert!(right_cmd.net_pitch_torque > 0.0);
 
-        // 반대로 왼쪽(-10도)으로 기울어지면 왼쪽(-X) 추력기 출력 > 오른쪽(+X) 추력기 출력
-        match ring.compute_differential_throttling(50.0, -10.0, 0.0) {
-            Ok(cmd) => {
-                let mut right_sum = 0.0;
-                let mut left_sum = 0.0;
-                for i in 0..THRUSTER_COUNT {
-                    if let (Some(t), Some(x)) = (cmd.throttles_pct.get(i), arms.get(i)) {
-                        if *x > 0.0 {
-                            right_sum += *t;
-                        } else {
-                            left_sum += *t;
-                        }
-                    }
+        let left_cmd = ring
+            .compute_differential_throttling(50.0, -10.0, 0.0)
+            .map_err(|e| format!("왼쪽 차동 추력 실패: {}", e))?;
+        let mut right_sum_l = 0.0;
+        let mut left_sum_l = 0.0;
+        for i in 0..THRUSTER_COUNT {
+            if let (Some(t), Some(x)) = (left_cmd.throttles_pct.get(i), arms.get(i)) {
+                if *x > 0.0 {
+                    right_sum_l += *t;
+                } else {
+                    left_sum_l += *t;
                 }
-                assert!(left_sum > right_sum);
-                assert!(cmd.net_pitch_torque < 0.0);
             }
-            Err(e) => assert!(false, "차동 추력 계산 실패: {}", e),
         }
+        assert!(left_sum_l > right_sum_l);
+        assert!(left_cmd.net_pitch_torque < 0.0);
+
+        // 기본 추력이 0%면 큰 기울기(15도)가 있어도 추력기가 절대 오점화되지 않음
+        let zero_cmd = ring
+            .compute_differential_throttling(0.0, 15.0, 5.0)
+            .map_err(|e| format!("0% 정지 명령 실패: {}", e))?;
+        for pct in &zero_cmd.throttles_pct {
+            assert_eq!(*pct, 0.0);
+        }
+        assert_eq!(zero_cmd.net_pitch_torque, 0.0);
+        Ok(())
     }
 
-    /// [테스트 4] 3번 추력기 고장 시 나머지 7기 엔진 아웃 보상 검증
+    /// [테스트 5] 3번 추력기 고장 시 7기 엔진 아웃 보상 + 3기 고장 시 비상안전모드
     #[test]
-    fn test_engine_out_thruster_3_compensation() {
+    fn test_engine_out_thruster_3_compensation() -> Result<(), String> {
         let mut ring = ThrusterRingController::new();
-        assert!(ring.inject_failure(3).is_ok());
+        ring.inject_failure(3)
+            .map_err(|e| format!("3번 고장 주입 실패: {}", e))?;
         assert_eq!(ring.healthy_count(), 7);
 
-        match ring.compute_differential_throttling(40.0, 8.0, 2.0) {
-            Ok(cmd) => {
-                assert!(cmd.engine_out_active);
-                assert_eq!(cmd.healthy_count, 7);
-                // 고장 난 3번(인덱스 2)은 반드시 0%
-                assert_eq!(cmd.throttles_pct.get(2), Some(&0.0));
-                // 모든 출력이 0%~100% 범위 안에 있어야 하며, 평균 추력은 40% 근처로 유지
-                for pct in &cmd.throttles_pct {
-                    assert!(*pct >= 0.0 && *pct <= 100.0);
-                }
-                assert!((cmd.average_thrust_pct - 40.0).abs() < 2.0);
-                // 오른쪽 기울기를 바로잡는 양(+)의 복원 회전력과 직교 축 균형(≈0) 유지
-                assert!(cmd.net_pitch_torque > 20.0);
-                assert!(cmd.net_y_torque.abs() < 1.0);
-            }
-            Err(e) => assert!(false, "엔진 아웃 보상 실패: {}", e),
+        let cmd = ring
+            .compute_differential_throttling(40.0, 8.0, 2.0)
+            .map_err(|e| format!("엔진 아웃 보상 실패: {}", e))?;
+        assert!(cmd.engine_out_active);
+        assert_eq!(cmd.healthy_count, 7);
+        assert_eq!(cmd.throttles_pct.get(2), Some(&0.0));
+        for pct in &cmd.throttles_pct {
+            assert!(*pct >= 0.0 && *pct <= 100.0);
         }
+        assert!((cmd.average_thrust_pct - 40.0).abs() < 2.0);
+        assert!(cmd.net_pitch_torque > 20.0);
+        assert!(cmd.net_y_torque.abs() < 1.0);
+
+        // 추가 2기(총 3기) 고장 -> 정상 5기 < 최소 6기 -> InsufficientThrusters 오류
+        ring.inject_failure(4)
+            .map_err(|e| format!("4번 고장 주입 실패: {}", e))?;
+        ring.inject_failure(5)
+            .map_err(|e| format!("5번 고장 주입 실패: {}", e))?;
+        assert!(matches!(
+            ring.compute_differential_throttling(40.0, 0.0, 0.0),
+            Err(ThrusterError::InsufficientThrusters {
+                healthy_count: 5,
+                minimum_required: 6
+            })
+        ));
+        Ok(())
     }
 
-    /// [테스트 5] 열차폐막 온도 안전 한계(섭씨 1,200도) 초과 시 비상정지 검증
+    /// [테스트 6] 열차폐막 온도 안전 한계(1,200 섭씨) 초과 시 밸브 100% 및 비상정지
     #[test]
     fn test_thermal_shield_overheat_emergency_abort() {
         let mut fc = StokeFlightComputer::new();
@@ -642,13 +738,96 @@ mod tests {
             .transition(FlightState::AtmosphericReentry)
             .is_ok());
 
-        // 안전 한계 1,200 섭씨를 넘는 1,250 섭씨 -> Err 반환 및 비상안전모드 전환!
         let result = fc.step_control(15_000.0, 600.0, 1_250.0, 0.0, 0.0, 30.0);
         assert!(result.is_err());
         assert_eq!(fc.state_machine.current(), FlightState::EmergencySafeMode);
+        assert!((fc.thermal_shield.valve_open_pct() - 100.0).abs() < 1e-6);
+        assert!(fc.last_abort_reason().is_some());
     }
 
-    /// [테스트 6] 전체 20단계 대기권 재진입 ~ 수직 착륙 시뮬레이션 완주 검증
+    /// [테스트 7] 절대영도 미만 거부 + 부분 냉각제 비례 축소 + 고갈 오류
+    #[test]
+    fn test_thermal_shield_sub_absolute_zero_and_partial_coolant() -> Result<(), String> {
+        let mut shield = ThermalShieldController::new();
+
+        assert!(matches!(
+            shield.update(-300.0, false),
+            Err(ThermalError::InvalidTemperature(_))
+        ));
+
+        // 1,000 섭씨 최대 개방 시 요구량 3.8%, 남은 양 1.9%(50%) -> 냉각력도 260의 절반(130)
+        shield.set_coolant_remaining_pct(1.9);
+        let partial = shield
+            .update(1_000.0, true)
+            .map_err(|e| format!("부분 냉각 계산 실패: {}", e))?;
+        assert!((partial.valve_open_pct - 100.0).abs() < 1e-6);
+        assert!((partial.cooling_power_c - 130.0).abs() < 1e-6);
+        assert_eq!(partial.coolant_remaining_pct, 0.0);
+
+        // 냉각제 0% 고갈 상태에서 냉각 요구 -> CoolantDepleted 오류
+        assert!(matches!(
+            shield.update(1_000.0, true),
+            Err(ThermalError::CoolantDepleted)
+        ));
+        Ok(())
+    }
+
+    /// [테스트 8] 비상안전모드 진입 후 정상 값으로 재호출해도 영구 차단 래치 유지
+    #[test]
+    fn test_emergency_safe_mode_latches_cutoff_forever() {
+        let mut fc = StokeFlightComputer::new();
+        assert!(fc.state_machine.transition(FlightState::OrbitalFlight).is_ok());
+        assert!(fc
+            .state_machine
+            .transition(FlightState::AtmosphericReentry)
+            .is_ok());
+
+        // 과열 비상정지 유발
+        assert!(fc.step_control(15_000.0, 600.0, 1_250.0, 0.0, 0.0, 40.0).is_err());
+        assert_eq!(fc.state_machine.current(), FlightState::EmergencySafeMode);
+        assert!(fc.thruster_ring.is_cutoff_latched());
+        for pct in &fc.last_thruster_cmd().throttles_pct {
+            assert_eq!(*pct, 0.0);
+        }
+
+        // 정상 온도와 정상 자세로 재호출해도 래치 때문에 계속 Err 반환!
+        assert!(fc.step_control(14_000.0, 500.0, 500.0, 0.0, 0.0, 40.0).is_err());
+        assert_eq!(fc.state_machine.current(), FlightState::EmergencySafeMode);
+        assert!(matches!(
+            fc.thruster_ring.compute_differential_throttling(40.0, 0.0, 0.0),
+            Err(ThrusterError::SafeCutoffLatched)
+        ));
+    }
+
+    /// [테스트 9] 발사대기/착륙완료 단계에서는 높은 기본 출력 요청도 0% 강제
+    #[test]
+    fn test_pad_idle_and_landed_never_fire_thrusters() -> Result<(), String> {
+        let mut fc = StokeFlightComputer::new();
+        let pad_tel = fc
+            .step_control(0.0, 0.0, 25.0, 3.0, 1.0, 80.0)
+            .map_err(|e| format!("발사대기 텔레메트리 실패: {}", e))?;
+        for pct in &pad_tel.thrusters.throttles_pct {
+            assert_eq!(*pct, 0.0);
+        }
+
+        assert!(fc.state_machine.transition(FlightState::OrbitalFlight).is_ok());
+        assert!(fc
+            .state_machine
+            .transition(FlightState::AtmosphericReentry)
+            .is_ok());
+        assert!(fc.state_machine.transition(FlightState::LandingBurn).is_ok());
+        assert!(fc.state_machine.transition(FlightState::Landed).is_ok());
+
+        let landed_tel = fc
+            .step_control(0.0, 0.0, 120.0, 2.0, 0.5, 80.0)
+            .map_err(|e| format!("착륙완료 텔레메트리 실패: {}", e))?;
+        for pct in &landed_tel.thrusters.throttles_pct {
+            assert_eq!(*pct, 0.0);
+        }
+        Ok(())
+    }
+
+    /// [테스트 10] 하드코딩/상한 치트 제거된 실제 물리 모델로 20단계 재진입~수직 착륙 완주
     #[test]
     fn test_full_20_step_reentry_to_landing_mission() {
         let summary = run_reentry_landing_simulation(false);
@@ -659,7 +838,9 @@ mod tests {
         assert!(summary.step10_engine_out_active);
         assert_eq!(summary.healthy_thrusters_final, 7);
         assert!((summary.step14_valve_open_pct - 100.0).abs() < 1e-6);
+        assert!(summary.step14_temp_c >= 1_050.0 && summary.step14_temp_c <= SAFE_TEMP_LIMIT_C);
         assert!(summary.max_shield_temp_c <= SAFE_TEMP_LIMIT_C);
+        assert!(summary.landing_tilt_deg.abs() <= 1.0);
         assert!(summary.coolant_remaining_pct > 40.0);
         assert!(summary.abort_reason.is_none());
     }
